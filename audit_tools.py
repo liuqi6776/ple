@@ -1,0 +1,239 @@
+# Copyright 2026 PLE-Apex Contributors
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+
+"""Deterministic pre-completion deliverable & G=1 structural integrity auditor.
+
+Runs inside the task container (read-only, zero LLM tokens, zero files created
+in `/app` or `/filesystem`) to catch common zero-score failure modes before
+invoking the Independent Adversarial Verifier:
+  - Missing or 0-byte deliverables
+  - Corrupt ZIP archives or unexpected internal paths
+  - Python syntax errors in `.py` deliverables
+  - Broken Excel formulas (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`,
+    `#NUM!`) or formulas missing cached evaluated values
+  - Truncated / unparseable IFC4 files
+  - Corrupt DOCX / PDF files
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import taskbridge
+
+AUDIT_SCRIPT = r"""
+import json, os, py_compile, sys, zipfile
+
+baseline = json.loads(sys.argv[1])
+roots = json.loads(sys.argv[2])
+SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".cache", "site-packages"}
+EXCEL_ERRORS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"}
+
+changed = []
+for root in roots:
+    if not os.path.isdir(root):
+        continue
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".ple"))
+        for fname in sorted(filenames):
+            fpath = os.path.join(dirpath, fname)
+            try:
+                st = os.lstat(fpath)
+                size, mtime = st.st_size, int(st.st_mtime)
+            except OSError:
+                continue
+            prev = baseline.get(fpath)
+            if prev is None or prev[0] != size or prev[1] != mtime:
+                changed.append({"path": fpath, "size": size, "status": "new" if prev is None else "modified"})
+
+issues = []
+details = []
+
+for item in changed[:80]:
+    p = item["path"]
+    sz = item["size"]
+    ext = os.path.splitext(p)[1].lower()
+    if sz == 0:
+        issues.append(f"ZERO-BYTE FILE: {p}")
+        continue
+
+    if ext == ".zip":
+        try:
+            with zipfile.ZipFile(p, "r") as zf:
+                bad = zf.testzip()
+                names = zf.namelist()
+                if bad:
+                    issues.append(f"CORRUPT ZIP {p}: bad member {bad}")
+                elif not names:
+                    issues.append(f"EMPTY ZIP: {p}")
+                else:
+                    details.append(f"ZIP `{p}` ({sz}B): {len(names)} member(s): {', '.join(names[:20])}")
+        except Exception as exc:
+            issues.append(f"INVALID ZIP {p}: {exc}")
+
+    elif ext == ".py":
+        try:
+            py_compile.compile(p, doraise=True)
+            details.append(f"PY `{p}` ({sz}B): syntax OK")
+        except Exception as exc:
+            issues.append(f"PYTHON SYNTAX ERROR in {p}: {exc}")
+
+    elif ext in (".xlsx", ".xlsm"):
+        try:
+            import openpyxl
+            wb_f = openpyxl.load_workbook(p, data_only=False, read_only=True)
+            wb_v = openpyxl.load_workbook(p, data_only=True, read_only=True)
+            errs = []
+            uncached = 0
+            for sname in wb_f.sheetnames:
+                for r_idx, (rf, rv) in enumerate(zip(wb_f[sname].iter_rows(values_only=True), wb_v[sname].iter_rows(values_only=True)), 1):
+                    if r_idx > 2000:
+                        break
+                    for c_idx, (vf, vv) in enumerate(zip(rf, rv), 1):
+                        if isinstance(vv, str) and vv.strip() in EXCEL_ERRORS:
+                            errs.append(f"{sname}!R{r_idx}C{c_idx}={vv.strip()}")
+                        elif isinstance(vf, str) and vf.startswith("=") and vv is None:
+                            uncached += 1
+            sheets = list(wb_f.sheetnames)
+            wb_f.close(); wb_v.close()
+            if errs:
+                issues.append(f"EXCEL FORMULA ERRORS in {p}: {', '.join(errs[:15])}")
+            if uncached > 0:
+                issues.append(f"EXCEL UNCACHED FORMULAS in {p}: {uncached} formula cell(s) have None cached values (run LibreOffice headless to recalculate!)")
+            details.append(f"XLSX `{p}` ({sz}B): sheets={sheets}, errors={len(errs)}, uncached_formulas={uncached}")
+        except ImportError:
+            details.append(f"XLSX `{p}` ({sz}B): openpyxl unavailable in task container")
+        except Exception as exc:
+            issues.append(f"INVALID XLSX {p}: {exc}")
+
+    elif ext == ".ifc":
+        try:
+            with open(p, "rb") as fh:
+                head = fh.read(256)
+                fh.seek(max(0, sz - 256))
+                tail = fh.read(256)
+            if b"ISO-10303-21;" not in head or b"END-ISO-10303-21;" not in tail:
+                issues.append(f"TRUNCATED/INVALID IFC HEADER OR FOOTER in {p}")
+            else:
+                extra = ""
+                try:
+                    import ifcopenshell
+                    m = ifcopenshell.open(p)
+                    extra = f", schema={m.schema}, entities={len(list(m))}"
+                except ImportError:
+                    pass
+                except Exception as exc:
+                    issues.append(f"IFCOPENSHELL PARSE ERROR in {p}: {exc}")
+                details.append(f"IFC `{p}` ({sz}B): header/footer OK{extra}")
+        except Exception as exc:
+            issues.append(f"IFC READ ERROR {p}: {exc}")
+
+    elif ext == ".pdf":
+        try:
+            with open(p, "rb") as fh:
+                magic = fh.read(8)
+            if not magic.startswith(b"%PDF-"):
+                issues.append(f"INVALID PDF HEADER in {p}")
+            else:
+                details.append(f"PDF `{p}` ({sz}B): header OK")
+        except Exception as exc:
+            issues.append(f"PDF READ ERROR {p}: {exc}")
+
+    elif ext == ".docx":
+        try:
+            with zipfile.ZipFile(p, "r") as zf:
+                if "word/document.xml" not in zf.namelist():
+                    issues.append(f"INVALID DOCX (missing word/document.xml): {p}")
+                else:
+                    details.append(f"DOCX `{p}` ({sz}B): archive OK")
+        except Exception as exc:
+            issues.append(f"INVALID DOCX {p}: {exc}")
+
+print(json.dumps({
+    "changed_count": len(changed),
+    "changed": changed[:80],
+    "issues": issues,
+    "details": details,
+}, ensure_ascii=False))
+"""
+
+
+async def run_deterministic_audit(
+    session: taskbridge.Session,
+    baseline_snapshot: dict[str, list[int]],
+    mcp_actions_taken: list[str],
+) -> tuple[bool, list[dict[str, Any]], str]:
+  """Audits all created/modified files in task container without modifying them.
+
+  Returns:
+    `(passed, changed_files, report_markdown)`
+  """
+  roots = []
+  for r in (session.workdir, "/app", "/filesystem"):
+    if r and r not in roots:
+      roots.append(r)
+
+  # Keep argv well under OS ARG_MAX by passing compact snapshot via stdin
+  payload = json.dumps({"baseline": baseline_snapshot, "roots": roots})
+  wrapped = (
+      "import json, sys\n"
+      "data = json.load(sys.stdin)\n"
+      "sys.argv = ['audit', json.dumps(data['baseline']), json.dumps(data['roots'])]\n"
+      + AUDIT_SCRIPT
+  )
+  cmd = (
+      f"python3 -c {json.dumps(wrapped)} <<'__PLE_AUDIT_EOF__'\n"
+      f"{payload}\n__PLE_AUDIT_EOF__"
+  )
+  try:
+    res = await session.exec(cmd, timeout_sec=60)
+  except (taskbridge.TaskError, Exception) as exc:
+    await session.log(f"audit failed: {exc}")
+    return True, [], f"(deterministic audit unavailable: {exc})"
+
+  if res.get("exit_code") != 0 or not res.get("output"):
+    await session.log(f"audit non-zero ({res.get('exit_code')})")
+    return True, [], "(deterministic audit returned non-zero)"
+
+  try:
+    raw = res["output"].strip()
+    data = json.loads(raw[raw.find("{") :])
+  except ValueError:
+    return True, [], "(deterministic audit output unparseable)"
+
+  changed = data.get("changed") or []
+  issues = data.get("issues") or []
+  details = data.get("details") or []
+
+  if not changed and not mcp_actions_taken:
+    issues.append(
+        "NO DELIVERABLE FILES CREATED/MODIFIED AND NO MCP WRITE ACTIONS RECORDED — verify whether files were written to the exact expected deliverable path!"
+    )
+
+  lines = [
+      "## Deterministic Deliverable Integrity Audit",
+      f"- **Created/Modified Files Detected**: {data.get('changed_count', len(changed))}",
+  ]
+  if changed:
+    for item in changed[:40]:
+      lines.append(
+          f"  - `[{item['status']}]` `{item['path']}` ({item['size']} bytes)"
+      )
+  if mcp_actions_taken:
+    lines.append(
+        f"- **MCP Tool Calls Executed**: {len(mcp_actions_taken)} ({', '.join(mcp_actions_taken[-15:])})"
+    )
+  if details:
+    lines.append("- **Format Checks**:")
+    for d in details[:30]:
+      lines.append(f"  - {d}")
+  if issues:
+    lines.append("- **FAILED INTEGRITY CHECKS (MUST FIX)**:")
+    for iss in issues:
+      lines.append(f"  - {iss}")
+  else:
+    lines.append("- **Integrity Status**: ALL DETERMINISTIC CHECKS PASSED")
+
+  return len(issues) == 0, changed, "\n".join(lines)

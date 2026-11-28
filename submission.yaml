@@ -1,0 +1,16 @@
+name: ple-apex
+model_api: google-cloud/gemini-4-neon
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  MAX_OUTPUT_TOKENS: "32000"
+  COMPACT_AT_TOKENS: "160000"
+  EFFORT_POLICY: "adaptive"
+  ENABLE_RECON: "1"
+  ENABLE_VISION: "1"
+  ENABLE_AUDIT_GATE: "1"
+  ENABLE_VERIFIER: "1"
+  MAX_VERIFY_ROUNDS: "2"
+  OFFLOAD_CHARS: "14000"
