@@ -1,6 +1,7 @@
 name: ple-apex
 model_api: openai-compatible/deepseek-flash
 install: uv venv --python 3.12 /opt/harness/venv && uv pip install --python /opt/harness/venv/bin/python
+  --default-index https://mirrors.aliyun.com/pypi/simple --extra-index-url https://pypi.org/simple
   -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
