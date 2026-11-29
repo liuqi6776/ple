@@ -48,7 +48,7 @@ MODEL_PRICING_PER_M: dict[str, tuple[float, float, float]] = {
     "deepseek-chat": (0.28, 0.42, 0.028),
 }
 
-MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4", "deepseek-flash")
+MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
 NO_EFFORT_MODELS = ("gemma", "llama")
 NO_MEDIUM_EFFORT_MODELS = ("deepseek",)
 LOW_EFFORT_TOOLS = frozenset({

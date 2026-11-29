@@ -689,6 +689,7 @@ class RoleRunner:
     self.last_tool_names: list[str] = []
     self.pending_images: list[dict[str, str]] = []
     self.has_new_images = False
+    self.length_backoff = 0
 
   def start(self, system_prompt: str, user_prompt: str) -> None:
     self.messages = [
@@ -725,6 +726,12 @@ class RoleRunner:
           has_new_images=self.has_new_images,
           wrapping_up=False,
       )
+      if self.length_backoff > 0 and effort:
+        # Step down reasoning effort after reasoning-only max-token truncation
+        step_down = {"max": "high", "high": "medium", "medium": "low", "low": "low"}
+        for _ in range(min(self.length_backoff, 3)):
+          effort = step_down.get(effort, "low")
+        effort = self.tracker.normalize_effort(effort, prefer_high=False)
       self.has_new_images = False
       try:
         reply = await self.complete(
@@ -747,8 +754,31 @@ class RoleRunner:
         self.session.final_message = text
 
       if not reply.calls:
+        if reply.finish == "length" and not visible(reply.text):
+          # Reasoning exhausted output ceiling before emitting any tool call or
+          # visible answer: step down reasoning effort and nudge immediate action.
+          self.length_backoff = min(self.length_backoff + 1, 3)
+          if self.messages and self.messages[-1].get("role") == "assistant":
+            self.messages.pop()
+          await self.session.log(
+              f"reasoning hit {self.max_output}-token limit before tool call;"
+              f" backoff={self.length_backoff}"
+          )
+          if nudges < 4:
+            nudges += 1
+            self.messages.append({
+                "role": "user",
+                "content": (
+                    f"Your previous turn hit the {self.max_output}-token output"
+                    " limit during internal reasoning before emitting a tool"
+                    " call. Keep reasoning brief and IMMEDIATELY emit your next"
+                    " concrete tool call (e.g., write/run a Python script under"
+                    " /tmp/ple_work/ via bash)."
+                ),
+            })
+            continue
         if visible(reply.text) and reply.finish == "length":
-          nudges, head = 0, head + reply.text
+          nudges, head, self.length_backoff = 0, head + reply.text, 0
           self.messages.append({
               "role": "user",
               "content": (
@@ -769,7 +799,7 @@ class RoleRunner:
         })
         continue
 
-      nudges, head = 0, ""
+      nudges, head, self.length_backoff = 0, "", 0
       self.last_tool_names = []
       self.pending_images = []
       for call, args in zip(reply.calls.values(), arguments):
@@ -1512,6 +1542,89 @@ class RoleRunner:
     return True
 
 
+def format_mcp_catalog(
+    mcp_map: dict[str, tuple[Any, dict[str, Any]]]
+) -> str:
+  """Groups MCP tools cleanly by server and app prefix, listing read tools first."""
+  groups: dict[str, list[str]] = {}
+  for full_name, (server, t) in mcp_map.items():
+    raw = str(t.get("name") or full_name)
+    parts = [p for p in re.split(r"[_-]+", raw) if p]
+    if len(parts) >= 2 and parts[1] in ("mcp", "v2", "v1", "js", "api"):
+      prefix = f"{parts[0]}_{parts[1]}" if parts[1] == "js" else parts[0]
+    elif parts:
+      prefix = parts[0]
+    else:
+      prefix = "general"
+    key = f"{server.name}/{prefix}"
+    groups.setdefault(key, []).append(full_name)
+
+  def sort_key(name: str) -> tuple[int, str]:
+    low = name.lower()
+    is_read = any(
+        k in low for k in ("list_", "search_", "get_", "read_", "show_", "find_")
+    )
+    return (0 if is_read else 1, low)
+
+  lines = []
+  for gkey in sorted(groups):
+    names = sorted(groups[gkey], key=sort_key)
+    shown = ", ".join(names[:28])
+    extra = f", ... (+{len(names) - 28} more via mcp_find)" if len(names) > 28 else ""
+    lines.append(f"- **{gkey}** ({len(names)} tools): {shown}{extra}")
+  return "\n".join(lines)
+
+
+def build_readonly_mcp_args(schema: dict[str, Any]) -> dict[str, Any] | None:
+  """Builds minimal read-only listing arguments from a tool's JSON schema."""
+  if not isinstance(schema, dict):
+    return {}
+  props = schema.get("properties") or {}
+  req = list(schema.get("required") or [])
+
+  def fill_obj(p: dict[str, Any], r: list[str]) -> dict[str, Any] | None:
+    out: dict[str, Any] = {}
+    for k in ("limit", "page_size"):
+      if k in p and isinstance(p[k], dict):
+        out[k] = 30
+    if "path" in p and ("path" in r or len(p) <= 3):
+      out["path"] = "/"
+    if "directory" in p and "directory" in r:
+      out["directory"] = "/"
+    for rk in r:
+      if rk not in out:
+        spec = p.get(rk) if isinstance(p.get(rk), dict) else {}
+        if "default" in spec:
+          out[rk] = spec["default"]
+        elif spec.get("type") == "object":
+          sub = fill_obj(spec.get("properties") or {}, list(spec.get("required") or []))
+          if sub is None:
+            return None
+          out[rk] = sub
+        else:
+          return None
+    return out
+
+  if "request" in props and isinstance(props["request"], dict) and (
+      props["request"].get("type") == "object" or "properties" in props["request"]
+  ):
+    sub_schema = props["request"]
+    sub = fill_obj(
+        sub_schema.get("properties") or {},
+        list(sub_schema.get("required") or []),
+    )
+    if sub is None:
+      return None
+    return {"request": sub}
+  return fill_obj(props, req)
+
+
+MCP_RECON_ALLOW = re.compile(
+    r"(?:^|_)(?:list_emails|list_pages|list_projects|list_files|list_events|list_calendars|list_work_packages|list_messages|list_channels)$",
+    re.I,
+)
+
+
 class PLEApexHarness:
   """Top-level orchestrator for one PLE task session."""
 
@@ -1574,14 +1687,55 @@ class PLEApexHarness:
       self.mcp_prompt_section = prompts.MCP_DIRECT
     else:
       self.mcp_tools_extra = list(MCP_DISCOVERY_TOOLS)
-      servers: dict[str, list[str]] = {}
-      for name, (server, _) in self.mcp_map.items():
-        servers.setdefault(server.name, []).append(name)
       self.mcp_prompt_section = prompts.MCP_CATALOG.format(
-          catalog="\n".join(
-              f"{s}: {', '.join(names)}" for s, names in servers.items()
-          )
+          catalog=format_mcp_catalog(self.mcp_map)
       )
+
+  async def _recon_mcp(self) -> str:
+    """Zero-token Phase 0 read-only top-level index of connected MCP apps."""
+    if len(self.mcp_map) < 3:
+      return ""
+    candidates: list[tuple[str, MCPServer, dict[str, Any], dict[str, Any]]] = []
+    seen_tools: set[str] = set()
+    for full_name, (server, t) in sorted(self.mcp_map.items()):
+      raw = str(t.get("name") or "")
+      if not MCP_RECON_ALLOW.search(raw) or raw in seen_tools:
+        continue
+      args = build_readonly_mcp_args(t.get("inputSchema") or {})
+      if args is None:
+        continue
+      seen_tools.add(raw)
+      candidates.append((full_name, server, t, args))
+      if len(candidates) >= 8:
+        break
+    if not candidates:
+      return ""
+
+    async def probe(item: tuple[str, MCPServer, dict[str, Any], dict[str, Any]]) -> tuple[str, str]:
+      full_name, server, t, args = item
+      try:
+        out = await asyncio.wait_for(server.call(t["name"], args), timeout=12.0)
+        if out and not out.startswith("error:"):
+          return full_name, out.strip()
+      except Exception:
+        pass
+      return full_name, ""
+
+    results = await asyncio.gather(*(probe(c) for c in candidates))
+    sections = []
+    for full_name, out in results:
+      if not out or out == "(no content)":
+        continue
+      sections.append(f"### `{full_name}`\n```\n{clip(out, 1800)}\n```")
+    if not sections:
+      return ""
+    await self.session.log(
+        f"phase 0 MCP recon: indexed {len(sections)}/{len(candidates)} read-only app endpoints"
+    )
+    return (
+        "## Phase 0 MCP Application Index (Auto-Discovered Before Turn 1 — Inspect Full Contents Before Deciding!)\n"
+        + "\n\n".join(sections)
+    )
 
   async def run(self) -> str:
     await self._connect_mcp()
@@ -1592,12 +1746,15 @@ class PLEApexHarness:
         else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
     )
 
-    # Phase 0: Zero-Token Deterministic Reconnaissance
+    # Phase 0: Zero-Token Deterministic Reconnaissance (Filesystem + Read-Only MCP Index)
     recon_md, baseline_ts, total_files = "", 0, 0
     if ENABLE_RECON:
       recon_md, baseline_ts, total_files = await recon.run_recon(
           self.session, self.mcp_summary_line
       )
+      mcp_recon_md = await self._recon_mcp()
+      if mcp_recon_md:
+        recon_md = f"{recon_md}\n\n{mcp_recon_md}" if recon_md else mcp_recon_md
     elif ENABLE_AUDIT_GATE:
       # Keep audit baseline independent of ENABLE_RECON for clean ablations
       _, baseline_ts, total_files = await recon.run_recon(
