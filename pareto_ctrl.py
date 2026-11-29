@@ -224,27 +224,38 @@ class ParetoTracker:
       return "high"
 
     # Worker role: reserve peak `max` effort for Turn 0 planning and confirmed
-    # `FIX` phases; use `high` for iterative DESIGN/COMPUTE/OPTIMIZE turns so
-    # models supporting `max` (GPT-6 / Claude) stay sharply Pareto-efficient.
+    # `FIX` phases; use `high` whenever computing, coding, editing, inspecting
+    # visuals, or past early discovery—so models that rarely call
+    # `update_contract` are NEVER silently starved at low/medium effort!
     if turn_index == 0:
       return high
     phase_up = (phase or "").upper()
     if has_new_images:
       return "high"
+    is_pure_read_io = bool(last_tool_names) and all(
+        t in LOW_EFFORT_TOOLS for t in last_tool_names
+    )
+    is_active_eng = any(
+        t in ("bash", "write_file", "edit_file") for t in last_tool_names
+    )
     if phase_up == "FIX":
-      if last_tool_names and all(t in LOW_EFFORT_TOOLS for t in last_tool_names):
+      if is_pure_read_io:
         return self.normalize_effort("medium", prefer_high=False)
       return high
     if phase_up in ("DESIGN", "COMPUTE", "OPTIMIZE"):
-      if last_tool_names and all(t in LOW_EFFORT_TOOLS for t in last_tool_names):
+      if is_pure_read_io:
         return self.normalize_effort("medium", prefer_high=False)
       return "high"
     if phase_up == "DISCOVERY":
-      if last_tool_names and all(t in LOW_EFFORT_TOOLS for t in last_tool_names):
+      if is_pure_read_io:
         return "low"
+      if is_active_eng or turn_index >= 18:
+        return "high"
       return self.normalize_effort("medium", prefer_high=False)
     if phase_up in ("DELIVER", "AUDIT"):
-      return self.normalize_effort("medium", prefer_high=False)
+      if is_pure_read_io:
+        return self.normalize_effort("medium", prefer_high=False)
+      return self.normalize_effort("medium", prefer_high=True)
     return high
 
   def summary_line(self) -> str:

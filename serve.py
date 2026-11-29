@@ -807,6 +807,12 @@ class RoleRunner:
         self.has_new_images = True
         self.pending_images = []
 
+      # Auto-promote phase if model starts writing/editing or passes early
+      # discovery without explicitly calling update_contract (cross-model safety)
+      if self.role == "worker" and str(self.shared.get("phase") or "DISCOVERY").upper() == "DISCOVERY":
+        if any(t in ("write_file", "edit_file") for t in self.last_tool_names) or stage_turns >= 20:
+          self.shared["phase"] = "COMPUTE"
+
       # Periodically append lightweight remaining-time and milestone reminders
       left = self.session.time_left()
       if self.messages[-1]["role"] == "tool":
@@ -816,10 +822,13 @@ class RoleRunner:
           if mins <= 30 or stage_turns % 5 == 0:
             reminders.append(f"{mins} minutes left in this stage")
         if self.role == "worker" and max_turns >= 80:
-          cur_phase = str(self.shared.get("phase") or "DISCOVERY").upper()
-          if stage_turns == 35 and cur_phase == "DISCOVERY":
+          if stage_turns == 35:
             reminders.append(
-                "Milestone: 35 turns spent in DISCOVERY — transition to DESIGN/COMPUTE/DELIVER soon so you build and verify deliverables early"
+                "Milestone (turn 35): lock your design/computation and build a complete compliant v1 deliverable early at its exact target path"
+            )
+          elif stage_turns == 75:
+            reminders.append(
+                "Milestone (turn 75): ensure all required deliverable files are written on disk, reconciled across files, and programmatically verified for G=1"
             )
           elif stage_turns == max_turns - 15:
             reminders.append(
