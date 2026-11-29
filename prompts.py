@@ -15,6 +15,9 @@ WORKER_SYSTEM = """You are a licensed principal physical engineer (structural, c
 - `inspect_image`: Visually inspect PNG/JPG drawings, plotted cross-sections, clash diagrams, or rendered deliverable previews (with optional zoom crop).
 - `inspect_spreadsheet`: Inspect `.xlsx`/`.xlsm` sheets showing BOTH formulas and cached values while automatically auditing for `#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`, `#NUM!`.
 - `inspect_docx`: Extract paragraphs and tables cleanly from Word `.docx` files.
+- `inspect_dxf`: Parse AutoCAD `.dxf` drawings—extracting units, layers, bounding box, block counts, dimensions, text/MTEXT annotations, and polyline lengths per layer.
+- `inspect_email`: Parse `.eml` correspondence cleanly (Date, From, To, Subject, attachments, decoded body).
+- `search_documents`: Fast regex search across ALL project `.pdf`, `.docx`, `.xlsx`, `.eml`, `.sec`, `.csv`, `.md`, and `.txt` files returning exact filenames and PDF page numbers / sheet rows—use this FIRST on large 10+ PDF corpora before rendering specific pages with `inspect_pdf_pages`!
 - `update_contract`: Record your current phase (`DISCOVERY`, `DESIGN`, `COMPUTE`, `DELIVER`, `OPTIMIZE`, `AUDIT`) and live engineering contract (exact deliverables, latest authoritative revisions, hard constraints `G=1`, optimization objective `O'`) in memory without creating extra files.
 
 ## Engineering Execution Protocol

@@ -224,6 +224,35 @@ VISION_AND_OFFICE_TOOLS = [
         ["path"],
         path={"type": "string"},
     ),
+    make_tool(
+        "inspect_dxf",
+        "Parse an AutoCAD (.dxf) drawing: units, layers, bounding box, block"
+        " insert counts, DIMENSION values, TEXT/MTEXT annotations, and polyline"
+        " lengths by layer.",
+        ["path"],
+        path={"type": "string"},
+        layer={"type": "string", "description": "Optional layer name filter."},
+    ),
+    make_tool(
+        "inspect_email",
+        "Parse an RFC-822 (.eml) email file showing headers, attachments, and"
+        " decoded body.",
+        ["path"],
+        path={"type": "string"},
+    ),
+    make_tool(
+        "search_documents",
+        "Search a regex/keyword across ALL project PDF, DOCX, XLSX, EML, SEC,"
+        " CSV, MD, and TXT files under a directory, returning exact file paths"
+        " and PDF page numbers / sheet rows. Use FIRST on multi-PDF corpora!",
+        ["query"],
+        query={"type": "string", "description": "Case-insensitive regex or keyword."},
+        root={
+            "type": "string",
+            "description": "Directory to search (defaults to workdir; pass /filesystem if project files live there).",
+        },
+        max_hits={"type": "integer", "description": "Max matches to return (default 35)."},
+    ),
 ]
 
 CONTRACT_TOOL = make_tool(
@@ -1199,6 +1228,30 @@ class RoleRunner:
         )
         return await self._maybe_offload("docx", out)
 
+      if name == "inspect_dxf":
+        out = await vision_tools.inspect_dxf(
+            self.session,
+            path=str(args["path"]),
+            layer=args.get("layer"),
+        )
+        return await self._maybe_offload("dxf", out)
+
+      if name == "inspect_email":
+        out = await vision_tools.inspect_email(
+            self.session,
+            path=str(args["path"]),
+        )
+        return await self._maybe_offload("eml", out)
+
+      if name == "search_documents":
+        out = await vision_tools.search_documents(
+            self.session,
+            query=str(args["query"]),
+            root=args.get("root"),
+            max_hits=int(args.get("max_hits", 35)),
+        )
+        return await self._maybe_offload("search", out)
+
       if name == "mcp_call":
         tname = str(args.get("tool", ""))
         targs = args.get("arguments") or {}
@@ -1249,6 +1302,8 @@ class RoleRunner:
               ".xlsx": "Use inspect_spreadsheet to inspect formulas & values.",
               ".xlsm": "Use inspect_spreadsheet to inspect formulas & values.",
               ".docx": "Use inspect_docx to extract paragraphs & tables.",
+              ".dxf": "Use inspect_dxf to inspect CAD layers, blocks, dimensions & text.",
+              ".eml": "Use inspect_email to parse headers, attachments & body.",
               ".png": "Use inspect_image to inspect it visually.",
               ".jpg": "Use inspect_image to inspect it visually.",
               ".jpeg": "Use inspect_image to inspect it visually.",

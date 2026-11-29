@@ -48,6 +48,10 @@ NO_EFFORT_MODELS = ("gemma", "llama")
 LOW_EFFORT_TOOLS = frozenset({
     "read_file",
     "inspect_spreadsheet",
+    "inspect_docx",
+    "inspect_dxf",
+    "inspect_email",
+    "search_documents",
     "mcp_find",
     "update_contract",
 })

@@ -31,12 +31,15 @@ for candidate in [workdir, "/app", "/filesystem"]:
             roots.append(candidate)
 
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".cache", "site-packages"}
-REV_PAT = re.compile(r"(rev[\s._-]*\d+|addend|supersed|correspond|email|comment|markup|rfi|submittal|final|issued|revision)", re.I)
+REV_PAT = re.compile(r"(task\.md|readme\.md|rev[\s._-]*\d+|addend|supersed|correspond|email|comment|markup|rfi|submittal|final|issued|revision|\.eml$)", re.I)
 
 files = []
 snapshot = {}
 ext_counts = {}
 flagged_files = []
+eml_index = []
+
+import email, email.policy
 
 for root in roots:
     for dirpath, dirnames, filenames in os.walk(root):
@@ -56,6 +59,18 @@ for root in roots:
                 files.append((fpath, size))
             if REV_PAT.search(fpath) and len(flagged_files) < 60:
                 flagged_files.append(fpath)
+            if ext == ".eml" and len(eml_index) < 35:
+                try:
+                    with open(fpath, "rb") as ef:
+                        msg = email.message_from_binary_file(ef, policy=email.policy.default)
+                    eml_index.append({
+                        "path": fpath,
+                        "date": str(msg.get("Date") or "")[:40],
+                        "from": str(msg.get("From") or "")[:50],
+                        "subject": str(msg.get("Subject") or "")[:90],
+                    })
+                except Exception:
+                    pass
 
 py_pkgs = {}
 for pkg in [
@@ -85,6 +100,7 @@ print(json.dumps({
     "ext_counts": dict(sorted(ext_counts.items(), key=lambda kv: -kv[1])[:20]),
     "files": files,
     "flagged_files": flagged_files,
+    "eml_index": eml_index,
     "py_pkgs": sorted(py_pkgs.keys()),
     "cli_tools": sorted(cli_tools.keys()),
     "snapshot": snapshot,
@@ -134,6 +150,7 @@ async def run_recon(
   files: list[list[Any]] = data.get("files") or []
   ext_counts: dict[str, int] = data.get("ext_counts") or {}
   flagged: list[str] = data.get("flagged_files") or []
+  eml_index: list[dict[str, str]] = data.get("eml_index") or []
   py_pkgs: list[str] = data.get("py_pkgs") or []
   cli_tools: list[str] = data.get("cli_tools") or []
 
@@ -150,6 +167,14 @@ async def run_recon(
     lines.append(f"- **Task Container CLI Tools**: `{', '.join(cli_tools)}`")
   if mcp_summary:
     lines.append(f"- **MCP Servers**: {mcp_summary}")
+  if eml_index:
+    lines.append(
+        f"- **Email Correspondence Index (`.eml`, {len(eml_index)} indexed — check latest dates/directives!)**:"
+    )
+    for em in eml_index[:25]:
+      lines.append(
+          f"  - `{em['path']}` | Date: `{em['date']}` | From: `{em['from']}` | Subject: {em['subject']}"
+      )
   if flagged:
     lines.append(
         "- **Revision / Correspondence / Review-Flagged Paths** (check timestamps & latest authority!):"

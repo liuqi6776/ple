@@ -14,12 +14,18 @@ container and pulling the compact PNG back.
 from __future__ import annotations
 
 import base64
+import collections
+import email
+import email.policy
 import io
 import json
+import math
 import posixpath
+import re
 from typing import Any
 
 import docx
+import ezdxf
 import openpyxl
 from PIL import Image
 import pymupdf as fitz
@@ -419,3 +425,358 @@ async def inspect_docx(
   if len(text) > max_chars:
     return text[:max_chars] + f"\n[... {len(text) - max_chars} chars truncated ...]"
   return text
+
+
+DXF_UNITS = {
+    0: "unitless",
+    1: "inches",
+    2: "feet",
+    3: "miles",
+    4: "millimeters",
+    5: "centimeters",
+    6: "meters",
+}
+
+
+async def inspect_dxf(
+    session: taskbridge.Session,
+    path: str,
+    layer: str | None = None,
+    max_texts: int = 120,
+) -> str:
+  """Extracts CAD layers, block counts, dimensions, texts, and line lengths from a `.dxf`."""
+  full_path = _resolve(session, path)
+  raw = await session.read_file(full_path)
+  try:
+    text_stream = io.StringIO(raw.decode("utf-8", errors="replace"))
+    doc = ezdxf.read(text_stream)
+  except Exception as exc:
+    return f"error: cannot parse DXF {full_path}: {exc}"
+
+  msp = doc.modelspace()
+  insunits = int(doc.header.get("$INSUNITS", 0) or 0)
+  unit_label = DXF_UNITS.get(insunits, f"code={insunits}")
+
+  layer_counts: collections.Counter[str] = collections.Counter()
+  layer_lengths: collections.defaultdict[str, float] = collections.defaultdict(float)
+  block_counts: collections.Counter[str] = collections.Counter()
+  texts: list[str] = []
+  dims: list[str] = []
+  xs: list[float] = []
+  ys: list[float] = []
+
+  def _add_pt(pt: Any) -> None:
+    try:
+      xs.append(float(pt[0]))
+      ys.append(float(pt[1]))
+    except Exception:
+      pass
+
+  for ent in msp:
+    try:
+      ent_layer = str(ent.dxf.layer)
+    except Exception:
+      ent_layer = "0"
+    if layer and ent_layer.lower() != layer.lower():
+      continue
+    dxftype = ent.dxftype()
+    layer_counts[ent_layer] += 1
+
+    if dxftype == "LINE":
+      s, e = ent.dxf.start, ent.dxf.end
+      _add_pt(s); _add_pt(e)
+      layer_lengths[ent_layer] += math.dist((s[0], s[1]), (e[0], e[1]))
+    elif dxftype == "LWPOLYLINE":
+      pts = [(p[0], p[1]) for p in ent.get_points("xy")]
+      for p in pts:
+        _add_pt(p)
+      for a, b in zip(pts, pts[1:]):
+        layer_lengths[ent_layer] += math.dist(a, b)
+      if ent.closed and len(pts) > 2:
+        layer_lengths[ent_layer] += math.dist(pts[-1], pts[0])
+    elif dxftype == "INSERT":
+      bname = str(ent.dxf.name)
+      block_counts[f"{bname} ({ent_layer})"] += 1
+      _add_pt(ent.dxf.insert)
+      for attrib in getattr(ent, "attribs", []):
+        t = str(attrib.dxf.text or "").strip()
+        if t and len(texts) < max_texts:
+          texts.append(f"[{ent_layer}|ATTRIB:{attrib.dxf.tag}] {t}")
+    elif dxftype == "TEXT":
+      t = str(ent.dxf.text or "").strip()
+      _add_pt(ent.dxf.insert)
+      if t and len(texts) < max_texts:
+        texts.append(f"[{ent_layer}|TEXT] {t}")
+    elif dxftype == "MTEXT":
+      try:
+        t = str(ent.plain_text() or "").strip().replace("\n", " / ")
+      except Exception:
+        t = str(ent.text or "").strip()
+      _add_pt(ent.dxf.insert)
+      if t and len(texts) < max_texts:
+        texts.append(f"[{ent_layer}|MTEXT] {t[:180]}")
+    elif dxftype == "DIMENSION":
+      try:
+        meas = ent.get_measurement()
+      except Exception:
+        meas = None
+      txt = str(getattr(ent.dxf, "text", "") or "").strip()
+      if len(dims) < 80:
+        dims.append(f"[{ent_layer}] val={meas} text={txt!r}")
+
+  bbox = (
+      f"X:[{min(xs):.2f}, {max(xs):.2f}] (dX={max(xs)-min(xs):.2f}), "
+      f"Y:[{min(ys):.2f}, {max(ys):.2f}] (dY={max(ys)-min(ys):.2f})"
+      if xs and ys
+      else "unavailable"
+  )
+  lines = [
+      f"DXF `{full_path}` | version={doc.dxfversion} | units={unit_label} | bbox={bbox}"
+      + (f" | filter_layer={layer}" if layer else ""),
+      f"Layers ({len(layer_counts)} with entities):",
+  ]
+  for lname, cnt in layer_counts.most_common(40):
+    ln = layer_lengths.get(lname, 0.0)
+    extra = f", total_line_len={ln:.2f}" if ln > 0 else ""
+    lines.append(f"  - `{lname}`: {cnt} entities{extra}")
+  if block_counts:
+    lines.append(f"\nBlock Inserts ({sum(block_counts.values())} total):")
+    for bname, cnt in block_counts.most_common(40):
+      lines.append(f"  - `{bname}`: {cnt}")
+  if dims:
+    lines.append(f"\nDimensions ({len(dims)} shown):")
+    for d in dims[:50]:
+      lines.append(f"  - {d}")
+  if texts:
+    lines.append(f"\nText / MTEXT / Attributes ({len(texts)} shown):")
+    for t in texts[:max_texts]:
+      lines.append(f"  - {t}")
+  return "\n".join(lines)
+
+
+async def inspect_email(
+    session: taskbridge.Session,
+    path: str,
+    max_chars: int = 14000,
+) -> str:
+  """Parses an RFC-822 `.eml` file cleanly (headers, attachments, decoded body)."""
+  full_path = _resolve(session, path)
+  raw = await session.read_file(full_path)
+  try:
+    msg = email.message_from_bytes(raw, policy=email.policy.default)
+  except Exception as exc:
+    return f"error: cannot parse email {full_path}: {exc}"
+
+  out = [
+      f"Email `{full_path}`",
+      f"- **Date**: {msg.get('Date', '')}",
+      f"- **From**: {msg.get('From', '')}",
+      f"- **To**: {msg.get('To', '')}",
+  ]
+  if msg.get("Cc"):
+    out.append(f"- **Cc**: {msg.get('Cc')}")
+  out.append(f"- **Subject**: {msg.get('Subject', '')}")
+
+  attachments: list[str] = []
+  bodies: list[str] = []
+  if msg.is_multipart():
+    for part in msg.walk():
+      disp = str(part.get_content_disposition() or "")
+      fname = part.get_filename()
+      ctype = part.get_content_type()
+      if fname or disp == "attachment":
+        payload = part.get_payload(decode=True) or b""
+        attachments.append(f"{fname or '(unnamed)'} ({ctype}, {len(payload)} bytes)")
+      elif ctype == "text/plain":
+        try:
+          bodies.append(part.get_content())
+        except Exception:
+          pass
+      elif ctype == "text/html" and not bodies:
+        try:
+          html = part.get_content()
+          bodies.append(re.sub(r"<[^>]+>", " ", html))
+        except Exception:
+          pass
+  else:
+    try:
+      bodies.append(str(msg.get_content()))
+    except Exception:
+      bodies.append(raw.decode("utf-8", errors="replace"))
+
+  if attachments:
+    out.append(f"- **Attachments ({len(attachments)})**: " + ", ".join(attachments))
+  out.append("\n### Body")
+  body_text = "\n---\n".join(b.strip() for b in bodies if b and b.strip()) or "(empty body)"
+  out.append(body_text)
+  text = "\n".join(out)
+  if len(text) > max_chars:
+    return text[:max_chars] + f"\n[... {len(text) - max_chars} chars truncated ...]"
+  return text
+
+
+SEARCH_DOCS_SCRIPT = r"""
+import email, email.policy, json, os, re, shutil, subprocess, sys, zipfile
+
+query = sys.argv[1]
+root = sys.argv[2]
+max_hits = int(sys.argv[3])
+pat = re.compile(query, re.I)
+
+SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".cache", "site-packages"}
+TEXT_EXTS = {".md", ".txt", ".csv", ".json", ".yaml", ".yml", ".xml", ".sec", ".ies", ".idf", ".py", ".ini", ".toml", ".sql"}
+
+hits = []
+scanned = 0
+
+def snippet(text, m):
+    s = max(0, m.start() - 90)
+    e = min(len(text), m.end() + 140)
+    return text[s:e].replace("\n", " ").replace("\r", " ").strip()
+
+def search_pdf(fpath):
+    try:
+        import pymupdf
+        doc = pymupdf.open(fpath)
+        for i, page in enumerate(doc, 1):
+            txt = page.get_text("text") or ""
+            m = pat.search(txt)
+            if m:
+                hits.append({"path": fpath, "loc": f"p.{i}/{len(doc)}", "snippet": snippet(txt, m)})
+                if len(hits) >= max_hits:
+                    break
+        doc.close()
+        return
+    except Exception:
+        pass
+    try:
+        import pypdf
+        reader = pypdf.PdfReader(fpath)
+        for i, page in enumerate(reader.pages, 1):
+            txt = page.extract_text() or ""
+            m = pat.search(txt)
+            if m:
+                hits.append({"path": fpath, "loc": f"p.{i}/{len(reader.pages)}", "snippet": snippet(txt, m)})
+                if len(hits) >= max_hits:
+                    break
+        return
+    except Exception:
+        pass
+    if shutil.which("pdftotext"):
+        try:
+            out = subprocess.run(["pdftotext", fpath, "-"], capture_output=True, text=True, timeout=15).stdout
+            for i, page_txt in enumerate(out.split("\x0c"), 1):
+                m = pat.search(page_txt)
+                if m:
+                    hits.append({"path": fpath, "loc": f"p.{i}", "snippet": snippet(page_txt, m)})
+                    if len(hits) >= max_hits:
+                        break
+        except Exception:
+            pass
+
+def search_docx(fpath):
+    try:
+        with zipfile.ZipFile(fpath) as zf:
+            xml = zf.read("word/document.xml").decode("utf-8", errors="replace")
+        txt = re.sub(r"<[^>]+>", " ", xml)
+        m = pat.search(txt)
+        if m:
+            hits.append({"path": fpath, "loc": "docx", "snippet": snippet(txt, m)})
+    except Exception:
+        pass
+
+def search_xlsx(fpath):
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(fpath, data_only=True, read_only=True)
+        for sname in wb.sheetnames:
+            for r_idx, row in enumerate(wb[sname].iter_rows(values_only=True), 1):
+                if r_idx > 1500:
+                    break
+                line = " | ".join(str(c) for c in row if c is not None)
+                m = pat.search(line)
+                if m:
+                    hits.append({"path": fpath, "loc": f"{sname}!R{r_idx}", "snippet": snippet(line, m)})
+                    break
+            if len(hits) >= max_hits:
+                break
+        wb.close()
+    except Exception:
+        pass
+
+for dirpath, dirnames, filenames in os.walk(root):
+    dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".ple"))
+    for fname in sorted(filenames):
+        if len(hits) >= max_hits:
+            break
+        fpath = os.path.join(dirpath, fname)
+        ext = os.path.splitext(fname)[1].lower()
+        try:
+            if os.path.getsize(fpath) > 40 * 1024 * 1024:
+                continue
+        except OSError:
+            continue
+        scanned += 1
+        if ext == ".pdf":
+            search_pdf(fpath)
+        elif ext == ".docx":
+            search_docx(fpath)
+        elif ext in (".xlsx", ".xlsm"):
+            search_xlsx(fpath)
+        elif ext == ".eml":
+            try:
+                with open(fpath, "rb") as ef:
+                    txt = ef.read().decode("utf-8", errors="replace")
+                m = pat.search(txt)
+                if m:
+                    hits.append({"path": fpath, "loc": "eml", "snippet": snippet(txt, m)})
+            except Exception:
+                pass
+        elif ext in TEXT_EXTS:
+            try:
+                with open(fpath, "r", encoding="utf-8", errors="replace") as tf:
+                    txt = tf.read(2_000_000)
+                m = pat.search(txt)
+                if m:
+                    line_no = txt.count("\n", 0, m.start()) + 1
+                    hits.append({"path": fpath, "loc": f"L{line_no}", "snippet": snippet(txt, m)})
+            except Exception:
+                pass
+
+print(json.dumps({"scanned": scanned, "hits": hits}, ensure_ascii=False))
+"""
+
+
+async def search_documents(
+    session: taskbridge.Session,
+    query: str,
+    root: str | None = None,
+    max_hits: int = 35,
+) -> str:
+  """Searches regex `query` across PDF, DOCX, XLSX, EML, SEC, and text project files."""
+  search_root = _resolve(session, root) if root else session.workdir
+  cmd = (
+      f"python3 -c {json.dumps(SEARCH_DOCS_SCRIPT)} "
+      f"{json.dumps(query)} {json.dumps(search_root)} {int(max(1, min(60, max_hits)))}"
+  )
+  res = await session.exec(cmd, timeout_sec=90)
+  if res.get("exit_code") != 0 or not res.get("output"):
+    return f"error: document search failed ({res.get('exit_code')}): {res.get('output', '')[:500]}"
+  raw = res["output"].strip()
+  try:
+    data = json.loads(raw[raw.find("{") :])
+  except ValueError:
+    return f"error: unparseable search output: {raw[:500]}"
+
+  hits = data.get("hits") or []
+  lines = [
+      f"Document search for `{query}` under `{search_root}`: {len(hits)} match(es) across {data.get('scanned', 0)} file(s)"
+  ]
+  for h in hits:
+    lines.append(f"- `{h['path']}` ({h['loc']}): {h['snippet']}")
+  if not hits:
+    lines.append(
+        "(no text matches; note scanned raster PDFs/PNGs require visual inspection via inspect_pdf_pages/inspect_image)"
+    )
+  return "\n".join(lines)
+
