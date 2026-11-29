@@ -55,7 +55,7 @@ RETRY_WAITS = (5, 15, 30, 60, 120)
 ENABLE_RECON = os.environ.get("ENABLE_RECON", "1") == "1"
 ENABLE_VISION = os.environ.get("ENABLE_VISION", "1") == "1"
 ENABLE_AUDIT_GATE = os.environ.get("ENABLE_AUDIT_GATE", "1") == "1"
-ENABLE_VERIFIER = os.environ.get("ENABLE_VERIFIER", "1") == "1"
+ENABLE_VERIFIER = os.environ.get("ENABLE_VERIFIER", "0") == "1"
 MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "1"))
 WORKER_MAX_TURNS = int(os.environ.get("WORKER_MAX_TURNS", "150"))
 FIX_MAX_TURNS = int(os.environ.get("FIX_MAX_TURNS", "35"))
@@ -1457,7 +1457,7 @@ class RoleRunner:
           "none",
           self.finish_margin,
           None,
-          "medium",
+          self.tracker.normalize_effort("medium", prefer_high=False),
       )
     except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
       await self.session.log(f"context: summary failed ({str(exc)[:200]})")

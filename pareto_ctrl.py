@@ -41,10 +41,16 @@ MODEL_PRICING_PER_M: dict[str, tuple[float, float, float]] = {
     "gpt-5.6-terra": (2.00, 12.00, 0.20),
     "gpt-5.4-mini": (0.75, 4.50, 0.075),
     "gpt-5.4-nano": (0.20, 1.25, 0.02),
+    # DeepSeek local-dev pricing (approx USD / 1M tokens)
+    "deepseek-v4-pro": (0.55, 2.19, 0.14),
+    "deepseek-flash": (0.28, 0.42, 0.028),
+    "deepseek-reasoner": (0.28, 0.42, 0.028),
+    "deepseek-chat": (0.28, 0.42, 0.028),
 }
 
-MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
+MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4", "deepseek-flash")
 NO_EFFORT_MODELS = ("gemma", "llama")
+NO_MEDIUM_EFFORT_MODELS = ("deepseek",)
 LOW_EFFORT_TOOLS = frozenset({
     "read_file",
     "inspect_spreadsheet",
@@ -160,6 +166,15 @@ class ParetoTracker:
       bucket.cost_usd += cost
     return cost
 
+  def normalize_effort(self, effort: str, *, prefer_high: bool = False) -> str:
+    """Clamps `effort` to levels supported by `self.model_name`."""
+    low = (self.model_name or "").lower()
+    if any(m in low for m in NO_EFFORT_MODELS):
+      return ""
+    if effort == "medium" and any(m in low for m in NO_MEDIUM_EFFORT_MODELS):
+      return "high" if prefer_high else "low"
+    return effort
+
   def choose_effort(
       self,
       *,
@@ -183,17 +198,17 @@ class ParetoTracker:
     """
     high = max_effort_label(self.model_name)
     if self.override_effort:
-      return self.override_effort
+      return self.normalize_effort(self.override_effort, prefer_high=True)
     if any(m in (self.model_name or "").lower() for m in NO_EFFORT_MODELS):
       return ""
     if self.policy in ("high", "max"):
       return high
     if self.policy in ("medium", "low"):
-      return self.policy
+      return self.normalize_effort(self.policy, prefer_high=(self.policy == "medium"))
 
     # Adaptive Pareto scheduling
     if wrapping_up:
-      return "medium"
+      return self.normalize_effort("medium", prefer_high=False)
     if role == "verifier":
       # Independent G=1 auditor uses peak reasoning on Turn 0 triage,
       # medium on pure file/MCP read lookups (saving ~50% cost on MCP worlds),
@@ -205,7 +220,7 @@ class ParetoTracker:
       if last_tool_names and all(
           t in LOW_EFFORT_TOOLS or t == "mcp_call" for t in last_tool_names
       ):
-        return "medium"
+        return self.normalize_effort("medium", prefer_high=False)
       return "high"
 
     # Worker role: reserve peak `max` effort for Turn 0 planning and confirmed
@@ -218,18 +233,18 @@ class ParetoTracker:
       return "high"
     if phase_up == "FIX":
       if last_tool_names and all(t in LOW_EFFORT_TOOLS for t in last_tool_names):
-        return "medium"
+        return self.normalize_effort("medium", prefer_high=False)
       return high
     if phase_up in ("DESIGN", "COMPUTE", "OPTIMIZE"):
       if last_tool_names and all(t in LOW_EFFORT_TOOLS for t in last_tool_names):
-        return "medium"
+        return self.normalize_effort("medium", prefer_high=False)
       return "high"
     if phase_up == "DISCOVERY":
       if last_tool_names and all(t in LOW_EFFORT_TOOLS for t in last_tool_names):
         return "low"
-      return "medium"
+      return self.normalize_effort("medium", prefer_high=False)
     if phase_up in ("DELIVER", "AUDIT"):
-      return "medium"
+      return self.normalize_effort("medium", prefer_high=False)
     return high
 
   def summary_line(self) -> str:
