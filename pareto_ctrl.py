@@ -195,13 +195,18 @@ class ParetoTracker:
     if wrapping_up:
       return "medium"
     if role == "verifier":
-      # Independent G=1 auditor always uses deep reasoning on first analysis,
-      # medium on pure file-read follow-ups, high on final verdict/math checks.
-      if turn_index == 0 or has_new_images:
+      # Independent G=1 auditor uses peak reasoning on Turn 0 triage,
+      # medium on pure file/MCP read lookups (saving ~50% cost on MCP worlds),
+      # and high on independent math/code/verdict synthesis.
+      if turn_index == 0:
         return high
-      if last_tool_names and all(t in LOW_EFFORT_TOOLS for t in last_tool_names):
+      if has_new_images:
+        return "high"
+      if last_tool_names and all(
+          t in LOW_EFFORT_TOOLS or t == "mcp_call" for t in last_tool_names
+      ):
         return "medium"
-      return high
+      return "high"
 
     # Worker role: reserve peak `max` effort for Turn 0 planning and confirmed
     # `FIX` phases; use `high` for iterative DESIGN/COMPUTE/OPTIMIZE turns so
