@@ -57,6 +57,8 @@ ENABLE_VISION = os.environ.get("ENABLE_VISION", "1") == "1"
 ENABLE_AUDIT_GATE = os.environ.get("ENABLE_AUDIT_GATE", "1") == "1"
 ENABLE_VERIFIER = os.environ.get("ENABLE_VERIFIER", "1") == "1"
 MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "1"))
+WORKER_MAX_TURNS = int(os.environ.get("WORKER_MAX_TURNS", "150"))
+FIX_MAX_TURNS = int(os.environ.get("FIX_MAX_TURNS", "35"))
 
 CONTEXT_FULL = re.compile(
     r"context.?(length|window|size|limit)|maximum context|too many"
@@ -703,6 +705,7 @@ class RoleRunner:
       reserve: float,
       update_final: bool = False,
       max_turns: int = 200,
+      stage_phase: str | None = None,
   ) -> str:
     nudges, head, stage_turns = 0, "", 0
     while stage_turns < max_turns:
@@ -712,7 +715,7 @@ class RoleRunner:
       phase = (
           "verify"
           if self.role == "verifier"
-          else str(self.shared.get("phase") or "DISCOVERY").lower()
+          else (stage_phase or str(self.shared.get("phase") or "DISCOVERY").lower())
       )
       effort = self.tracker.choose_effort(
           role=self.role,
@@ -1633,6 +1636,7 @@ class PLEApexHarness:
     summary = await worker.run_until_answer(
         reserve=verify_reserve if ENABLE_VERIFIER else finish_margin,
         update_final=True,
+        max_turns=WORKER_MAX_TURNS,
     )
 
     # Detect trivial smoke/minimal tasks structurally (zero hardcoding):
@@ -1677,7 +1681,10 @@ class PLEApexHarness:
             )
             summary = (
                 await worker.run_until_answer(
-                    reserve=finish_margin, update_final=True, max_turns=30
+                    reserve=finish_margin,
+                    update_final=True,
+                    max_turns=30,
+                    stage_phase="fix",
                 )
                 or summary
             )
@@ -1754,7 +1761,10 @@ class PLEApexHarness:
         )
         summary = (
             await worker.run_until_answer(
-                reserve=finish_margin, update_final=True, max_turns=45
+                reserve=finish_margin,
+                update_final=True,
+                max_turns=FIX_MAX_TURNS,
+                stage_phase="fix",
             )
             or summary
         )

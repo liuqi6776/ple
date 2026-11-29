@@ -203,18 +203,22 @@ class ParetoTracker:
         return "medium"
       return high
 
-    # Worker role
+    # Worker role: reserve peak `max` effort for Turn 0 planning and confirmed
+    # `FIX` phases; use `high` for iterative DESIGN/COMPUTE/OPTIMIZE turns so
+    # models supporting `max` (GPT-6 / Claude) stay sharply Pareto-efficient.
     if turn_index == 0:
       return high
     phase_up = (phase or "").upper()
     if has_new_images:
-      return "high" if phase_up == "DISCOVERY" else high
-    if phase_up in ("DESIGN", "COMPUTE", "OPTIMIZE", "FIX"):
-      # Even in compute/fix, if the previous step was purely reading text files,
-      # medium is plenty to parse before invoking high-effort calculation.
+      return "high"
+    if phase_up == "FIX":
       if last_tool_names and all(t in LOW_EFFORT_TOOLS for t in last_tool_names):
         return "medium"
       return high
+    if phase_up in ("DESIGN", "COMPUTE", "OPTIMIZE"):
+      if last_tool_names and all(t in LOW_EFFORT_TOOLS for t in last_tool_names):
+        return "medium"
+      return "high"
     if phase_up == "DISCOVERY":
       if last_tool_names and all(t in LOW_EFFORT_TOOLS for t in last_tool_names):
         return "low"
