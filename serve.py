@@ -702,10 +702,10 @@ class RoleRunner:
       *,
       reserve: float,
       update_final: bool = False,
-      max_turns: int = 120,
+      max_turns: int = 200,
   ) -> str:
-    nudges, head = 0, ""
-    while self.turn_index < max_turns:
+    nudges, head, stage_turns = 0, "", 0
+    while stage_turns < max_turns:
       left = self.session.time_left()
       if left is not None and left < reserve:
         return await self.finish("Time is almost up for this stage.", reserve=self.finish_margin)
@@ -735,6 +735,7 @@ class RoleRunner:
         return await self.finish("Time budget reached for this stage.", reserve=self.finish_margin)
 
       self.turn_index += 1
+      stage_turns += 1
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
         self.messages.append(reply.message())
@@ -803,12 +804,26 @@ class RoleRunner:
         self.has_new_images = True
         self.pending_images = []
 
-      # Periodically append lightweight remaining-time notice without touching prefix
+      # Periodically append lightweight remaining-time and milestone reminders
       left = self.session.time_left()
-      if left is not None and self.messages[-1]["role"] == "tool":
-        mins = max(0, int((left - reserve) // 60))
-        if mins <= 30 or self.turn_index % 5 == 0:
-          self.messages[-1]["content"] += f"\n[{mins} minutes left in this stage]"
+      if self.messages[-1]["role"] == "tool":
+        reminders = []
+        if left is not None:
+          mins = max(0, int((left - reserve) // 60))
+          if mins <= 30 or stage_turns % 5 == 0:
+            reminders.append(f"{mins} minutes left in this stage")
+        if self.role == "worker" and max_turns >= 80:
+          cur_phase = str(self.shared.get("phase") or "DISCOVERY").upper()
+          if stage_turns == 35 and cur_phase == "DISCOVERY":
+            reminders.append(
+                "Milestone: 35 turns spent in DISCOVERY — transition to DESIGN/COMPUTE/DELIVER soon so you build and verify deliverables early"
+            )
+          elif stage_turns == max_turns - 15:
+            reminders.append(
+                "CRITICAL: only 15 turns left in this stage — write and verify every required deliverable file at its exact target path IMMEDIATELY"
+            )
+        if reminders:
+          self.messages[-1]["content"] += "\n[" + " | ".join(reminders) + "]"
 
       if self.prompt_tokens > self.compact_at():
         await self.compact()
@@ -1566,9 +1581,14 @@ class PLEApexHarness:
     )
 
     # Phase 0: Zero-Token Deterministic Reconnaissance
-    recon_md, baseline_snapshot, total_files = "", {}, 0
+    recon_md, baseline_ts, total_files = "", 0, 0
     if ENABLE_RECON:
-      recon_md, baseline_snapshot, total_files = await recon.run_recon(
+      recon_md, baseline_ts, total_files = await recon.run_recon(
+          self.session, self.mcp_summary_line
+      )
+    elif ENABLE_AUDIT_GATE:
+      # Keep audit baseline independent of ENABLE_RECON for clean ablations
+      _, baseline_ts, total_files = await recon.run_recon(
           self.session, self.mcp_summary_line
       )
 
@@ -1629,34 +1649,40 @@ class PLEApexHarness:
       for round_idx in range(max(1, MAX_VERIFY_ROUNDS)):
         audit_ok, changed_files, audit_md = True, [], ""
         if ENABLE_AUDIT_GATE:
-          audit_ok, changed_files, audit_md = (
-              await audit_tools.run_deterministic_audit(
-                  self.session,
-                  baseline_snapshot,
-                  self.shared_state.get("mcp_calls", []),
-              )
-          )
-          await self.session.log(f"audit round {round_idx + 1}: ok={audit_ok}")
+          for audit_try in range(2):
+            audit_ok, changed_files, audit_md = (
+                await audit_tools.run_deterministic_audit(
+                    self.session,
+                    baseline_ts,
+                    self.shared_state.get("mcp_calls", []),
+                )
+            )
+            await self.session.log(
+                f"audit round {round_idx + 1}.{audit_try + 1}: ok={audit_ok}"
+                + ("" if audit_ok else f" | {audit_md.splitlines()[-1][:300]}")
+            )
+            if audit_ok:
+              break
+            left = self.session.time_left()
+            if left is not None and left < finish_margin + 120:
+              break
+            self.shared_state["phase"] = "FIX"
+            worker.append_user(
+                "The automated deterministic deliverable integrity gate FAILED"
+                f" before final verification:\n\n{audit_md}\n\nFix EVERY failed"
+                " check immediately (make sure all required deliverables are"
+                " written at the exact requested paths, Excel formulas are"
+                " recalculated with zero errors, and ZIP/IFC/DOCX archives are"
+                " valid), then reply with your updated engineering summary."
+            )
+            summary = (
+                await worker.run_until_answer(
+                    reserve=finish_margin, update_final=True, max_turns=30
+                )
+                or summary
+            )
 
         left = self.session.time_left()
-        if not audit_ok:
-          if left is not None and left < finish_margin + 120:
-            break
-          self.shared_state["phase"] = "FIX"
-          worker.append_user(
-              "The automated deterministic deliverable integrity gate FAILED before"
-              f" final verification:\n\n{audit_md}\n\nFix EVERY failed check"
-              " immediately, verify cleanly, then reply with your updated final"
-              " summary."
-          )
-          summary = (
-              await worker.run_until_answer(
-                  reserve=finish_margin, update_final=True, max_turns=25
-              )
-              or summary
-          )
-          continue
-
         if not ENABLE_VERIFIER:
           break
         if left is not None and left < finish_margin + 300:
@@ -1693,15 +1719,18 @@ class PLEApexHarness:
             else max(finish_margin, left * 0.50 if left > 900 else finish_margin)
         )
         verdict = await verifier.run_until_answer(
-            reserve=ver_reserve, update_final=False, max_turns=14
+            reserve=ver_reserve, update_final=False, max_turns=16
         )
-        await self.session.log(f"verifier round {round_idx + 1}: {verdict[:800]}")
+        await self.session.log(f"verifier round {round_idx + 1}: {verdict[:1200]}")
 
         verdict_clean = verdict.strip()
+        upper_v = verdict_clean.upper()
+        has_major = ("[CRITICAL" in upper_v) or ("[OPTIMIZATION" in upper_v)
         passed = (
             not verdict_clean
-            or "VERDICT: PASS" in verdict_clean.upper()
+            or "VERDICT: PASS" in upper_v
             or verdict_clean.strip("*_. \r\n\t").upper() == "PASS"
+            or ("FIX_REQUIRED" in upper_v and not has_major)
         )
         if passed:
           break
@@ -1716,17 +1745,41 @@ class PLEApexHarness:
             " primary source files; resolve every confirmed `[CRITICAL G=0]`"
             " defect and high-impact `[OPTIMIZATION O']` opportunity (do not"
             " break already-verified constraints if a reviewer item rests on a"
-            " misreading). After verifying your final outputs, reply with a"
-            " clean, authoritative final engineering summary of the delivered"
-            " files, MCP actions, and verified key numbers with units (do not"
-            " include internal reviewer tags such as `FIX_REQUIRED`)."
+            " misreading). Re-run your checks and regenerate final deliverables"
+            " (including repackaging any ZIP archive and recalculating any"
+            " Excel formulas!), then reply with a clean, authoritative final"
+            " engineering summary of the delivered files, MCP actions, and"
+            " verified key numbers with units (do not include internal reviewer"
+            " tags such as `FIX_REQUIRED`)."
         )
         summary = (
             await worker.run_until_answer(
-                reserve=finish_margin, update_final=True, max_turns=35
+                reserve=finish_margin, update_final=True, max_turns=45
             )
             or summary
         )
+        # Final quick deterministic integrity check after worker fixes
+        if ENABLE_AUDIT_GATE:
+          post_ok, _, post_md = await audit_tools.run_deterministic_audit(
+              self.session,
+              baseline_ts,
+              self.shared_state.get("mcp_calls", []),
+          )
+          await self.session.log(
+              f"post-fix audit round {round_idx + 1}: ok={post_ok}"
+              + ("" if post_ok else f" | {post_md.splitlines()[-1][:300]}")
+          )
+          if not post_ok and (self.session.time_left() or 9999) > finish_margin + 120:
+            worker.append_user(
+                "Post-fix deterministic deliverable check FAILED:\n\n"
+                f"{post_md}\n\nRepair immediately and reply with your clean final summary."
+            )
+            summary = (
+                await worker.run_until_answer(
+                    reserve=finish_margin, update_final=True, max_turns=15
+                )
+                or summary
+            )
 
     await self.session.log(self.tracker.summary_line())
     print(self.tracker.summary_line(), file=sys.stderr, flush=True)

@@ -8,8 +8,9 @@ Runs one fast read-only shell probe inside the task container before Turn 1 so
 the model immediately sees:
   1. Complete categorized project tree (with revision/correspondence flags)
   2. Installed engineering libraries & CLI utilities in the task container
-  3. Snapshot of existing files (used later by the deliverable auditor to detect
-     newly created or modified files without creating any files in /app)
+  3. Baseline filesystem snapshot saved to `/tmp/ple_baseline_snapshot.json`
+     inside the task container (zero WebSocket overhead, never truncates on
+     large multi-thousand-file worlds, zero `/app` or `/filesystem` pollution)
 """
 
 from __future__ import annotations
@@ -21,39 +22,52 @@ from typing import Any
 import taskbridge
 
 RECON_SCRIPT = r"""
-import json, os, re, shutil, subprocess, sys
+import email, email.policy, json, os, re, shutil, time
 
 workdir = os.getcwd()
-roots = []
+raw_roots = []
 for candidate in [workdir, "/app", "/filesystem"]:
     if os.path.isdir(candidate):
         real = os.path.realpath(candidate)
-        if real not in [os.path.realpath(r) for r in roots]:
-            roots.append(candidate)
+        raw_roots.append((real, candidate))
+
+# Deduplicate nested roots (e.g. /app/files inside /app) so files are walked once
+roots = []
+for real, cand in sorted(raw_roots, key=lambda x: len(x[0])):
+    if any(real == r_real or real.startswith(r_real.rstrip("/") + "/") for r_real, _ in roots):
+        continue
+    roots.append((real, cand))
+root_paths = [cand for _, cand in roots]
 
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".cache", "site-packages"}
 REV_PAT = re.compile(r"(task\.md|readme\.md|rev[\s._-]*\d+|addend|supersed|correspond|email|comment|markup|rfi|submittal|final|issued|revision|\.eml$)", re.I)
 
 files = []
 snapshot = {}
+seen_real = set()
 ext_counts = {}
 flagged_files = []
 eml_index = []
+baseline_ts = int(time.time())
 
-import email, email.policy
-
-for root in roots:
+for root in root_paths:
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".ple"))
         for fname in sorted(filenames):
+            if fname.startswith(".~lock"):
+                continue
             fpath = os.path.join(dirpath, fname)
             try:
+                rpath = os.path.realpath(fpath)
+                if rpath in seen_real:
+                    continue
+                seen_real.add(rpath)
                 st = os.lstat(fpath)
                 size = st.st_size
                 mtime = int(st.st_mtime)
             except OSError:
                 continue
-            snapshot[fpath] = [size, mtime]
+            snapshot[rpath] = [size, mtime]
             ext = os.path.splitext(fname)[1].lower() or "(noext)"
             ext_counts[ext] = ext_counts.get(ext, 0) + 1
             if len(files) < 260:
@@ -72,6 +86,12 @@ for root in roots:
                     })
                 except Exception:
                     pass
+
+try:
+    with open("/tmp/ple_baseline_snapshot.json", "w", encoding="utf-8") as sf:
+        json.dump({"ts": baseline_ts, "roots": root_paths, "snapshot": snapshot}, sf)
+except Exception:
+    pass
 
 py_pkgs = {}
 for pkg in [
@@ -96,7 +116,8 @@ for tool in [
 
 print(json.dumps({
     "workdir": workdir,
-    "roots": roots,
+    "roots": root_paths,
+    "baseline_ts": baseline_ts,
     "total_files": len(snapshot),
     "ext_counts": dict(sorted(ext_counts.items(), key=lambda kv: -kv[1])[:20]),
     "files": files,
@@ -104,7 +125,6 @@ print(json.dumps({
     "eml_index": eml_index,
     "py_pkgs": sorted(py_pkgs.keys()),
     "cli_tools": sorted(cli_tools.keys()),
-    "snapshot": snapshot,
 }, ensure_ascii=False))
 """
 
@@ -119,36 +139,34 @@ def _human_size(n: int) -> str:
 
 async def run_recon(
     session: taskbridge.Session, mcp_summary: str
-) -> tuple[str, dict[str, list[int]], int]:
-  """Runs read-only Phase 0 recon.
+) -> tuple[str, int, int]:
+  """Runs read-only Phase 0 recon and writes `/tmp/ple_baseline_snapshot.json`.
 
   Returns:
-    `(manifest_markdown, baseline_snapshot, total_file_count)` where
-    `baseline_snapshot` maps `filepath -> [size, mtime]`.
+    `(manifest_markdown, baseline_ts, total_file_count)`
   """
   b64 = base64.b64encode(RECON_SCRIPT.encode("utf-8")).decode("ascii")
   cmd = f"python3 -c 'import base64; exec(base64.b64decode(\"{b64}\").decode())'"
   try:
-    res = await session.exec(cmd, timeout_sec=30)
+    res = await session.exec(cmd, timeout_sec=45)
   except (taskbridge.TaskError, Exception) as exc:
     await session.log(f"recon failed: {exc}")
-    return "", {}, 0
+    return "", 0, 0
 
   if res.get("exit_code") != 0 or not res.get("output"):
     await session.log(f"recon non-zero ({res.get('exit_code')})")
-    return "", {}, 0
+    return "", 0, 0
 
   try:
-    # Handle any stray stderr lines before JSON object
     raw = res["output"].strip()
     start = raw.find("{")
     data: dict[str, Any] = json.loads(raw[start:] if start >= 0 else raw)
   except ValueError as exc:
     await session.log(f"recon JSON parse error: {exc}")
-    return "", {}, 0
+    return "", 0, 0
 
-  snapshot: dict[str, list[int]] = data.get("snapshot") or {}
-  total_files: int = int(data.get("total_files") or len(snapshot))
+  baseline_ts: int = int(data.get("baseline_ts") or 0)
+  total_files: int = int(data.get("total_files") or 0)
   files: list[list[Any]] = data.get("files") or []
   ext_counts: dict[str, int] = data.get("ext_counts") or {}
   flagged: list[str] = data.get("flagged_files") or []
@@ -196,4 +214,4 @@ async def run_recon(
   else:
     lines.append("- **Workspace Files**: (empty directory)")
 
-  return "\n".join(lines), snapshot, total_files
+  return "\n".join(lines), baseline_ts, total_files

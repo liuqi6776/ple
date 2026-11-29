@@ -206,9 +206,9 @@ class ParetoTracker:
     # Worker role
     if turn_index == 0:
       return high
-    if has_new_images:
-      return high
     phase_up = (phase or "").upper()
+    if has_new_images:
+      return "high" if phase_up == "DISCOVERY" else high
     if phase_up in ("DESIGN", "COMPUTE", "OPTIMIZE", "FIX"):
       # Even in compute/fix, if the previous step was purely reading text files,
       # medium is plenty to parse before invoking high-effort calculation.

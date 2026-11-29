@@ -11,7 +11,8 @@ invoking the Independent Adversarial Verifier:
   - Corrupt ZIP archives or unexpected internal paths
   - Python syntax errors in `.py` deliverables
   - Broken Excel formulas (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`,
-    `#NUM!`) or formulas missing cached evaluated values
+    `#NUM!`) or formulas missing cached evaluated values (when LibreOffice is
+    available to recalculate)
   - Truncated / unparseable IFC4 files
   - Corrupt DOCX / PDF files
 """
@@ -25,29 +26,66 @@ from typing import Any
 import taskbridge
 
 AUDIT_SCRIPT = r"""
-import json, os, py_compile, sys, zipfile
+import json, os, py_compile, shutil, sys, zipfile
 
-baseline = json.loads(sys.argv[1])
-roots = json.loads(sys.argv[2])
+cfg = json.loads(sys.argv[1])
+fallback_ts = int(cfg.get("baseline_ts") or 0)
+candidate_roots = cfg.get("roots") or []
+
+baseline = {}
+baseline_ts = fallback_ts
+snap_path = "/tmp/ple_baseline_snapshot.json"
+if os.path.isfile(snap_path):
+    try:
+        with open(snap_path, "r", encoding="utf-8") as sf:
+            sdata = json.load(sf)
+        baseline = sdata.get("snapshot") or {}
+        baseline_ts = int(sdata.get("ts") or fallback_ts)
+    except Exception:
+        pass
+
+raw_roots = []
+for cand in candidate_roots:
+    if cand and os.path.isdir(cand):
+        raw_roots.append((os.path.realpath(cand), cand))
+
+# Deduplicate nested roots so files in /app/files are never double-scanned under /app
+roots = []
+for real, cand in sorted(raw_roots, key=lambda x: len(x[0])):
+    if any(real == r_real or real.startswith(r_real.rstrip("/") + "/") for r_real, _ in roots):
+        continue
+    roots.append((real, cand))
+
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".cache", "site-packages"}
 EXCEL_ERRORS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"}
+has_libreoffice = bool(shutil.which("libreoffice") or shutil.which("soffice"))
 
 changed = []
-for root in roots:
-    if not os.path.isdir(root):
-        continue
+seen_real = set()
+for _, root in roots:
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".ple"))
         for fname in sorted(filenames):
+            if fname.startswith(".~lock"):
+                continue
             fpath = os.path.join(dirpath, fname)
             try:
+                rpath = os.path.realpath(fpath)
+                if rpath in seen_real:
+                    continue
+                seen_real.add(rpath)
                 st = os.lstat(fpath)
                 size, mtime = st.st_size, int(st.st_mtime)
             except OSError:
                 continue
-            prev = baseline.get(fpath)
-            if prev is None or prev[0] != size or prev[1] != mtime:
-                changed.append({"path": fpath, "size": size, "status": "new" if prev is None else "modified"})
+            prev = baseline.get(rpath)
+            if prev is None:
+                # Guard against pre-existing read-only world/firm files if snapshot missed a mount
+                if baseline_ts > 0 and mtime < baseline_ts - 2:
+                    continue
+                changed.append({"path": fpath, "size": size, "status": "new"})
+            elif prev[0] != size or prev[1] != mtime:
+                changed.append({"path": fpath, "size": size, "status": "modified"})
 
 issues = []
 details = []
@@ -101,7 +139,7 @@ for item in changed[:80]:
             wb_f.close(); wb_v.close()
             if errs:
                 issues.append(f"EXCEL FORMULA ERRORS in {p}: {', '.join(errs[:15])}")
-            if uncached > 0:
+            if uncached > 0 and has_libreoffice:
                 issues.append(f"EXCEL UNCACHED FORMULAS in {p}: {uncached} formula cell(s) have None cached values (run LibreOffice headless to recalculate!)")
             details.append(f"XLSX `{p}` ({sz}B): sheets={sheets}, errors={len(errs)}, uncached_formulas={uncached}")
         except ImportError:
@@ -163,7 +201,7 @@ print(json.dumps({
 
 async def run_deterministic_audit(
     session: taskbridge.Session,
-    baseline_snapshot: dict[str, list[int]],
+    baseline_ts: int,
     mcp_actions_taken: list[str],
 ) -> tuple[bool, list[dict[str, Any]], str]:
   """Audits all created/modified files in task container without modifying them.
@@ -176,12 +214,10 @@ async def run_deterministic_audit(
     if r and r not in roots:
       roots.append(r)
 
-  # Pass both script and payload via base64 / stdin so shell quoting never fails
-  payload = json.dumps({"baseline": baseline_snapshot, "roots": roots})
+  payload = json.dumps({"baseline_ts": baseline_ts, "roots": roots})
   wrapped = (
-      "import json, sys\n"
-      "data = json.load(sys.stdin)\n"
-      "sys.argv = ['audit', json.dumps(data['baseline']), json.dumps(data['roots'])]\n"
+      "import sys\n"
+      "sys.argv = ['audit', sys.stdin.read()]\n"
       + AUDIT_SCRIPT
   )
   b64_script = base64.b64encode(wrapped.encode("utf-8")).decode("ascii")
