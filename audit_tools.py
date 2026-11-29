@@ -102,13 +102,67 @@ for item in changed[:80]:
         try:
             with zipfile.ZipFile(p, "r") as zf:
                 bad = zf.testzip()
-                names = zf.namelist()
+                infos = zf.infolist()
+                names = [i.filename for i in infos]
                 if bad:
                     issues.append(f"CORRUPT ZIP {p}: bad member {bad}")
                 elif not names:
                     issues.append(f"EMPTY ZIP: {p}")
                 else:
-                    details.append(f"ZIP `{p}` ({sz}B): {len(names)} member(s): {', '.join(names[:20])}")
+                    member_notes = []
+                    for info in infos:
+                        if info.is_dir():
+                            continue
+                        if info.file_size == 0:
+                            issues.append(f"ZERO-BYTE ZIP MEMBER {p}::{info.filename}")
+                            continue
+                        mext = os.path.splitext(info.filename)[1].lower()
+                        if mext == ".csv":
+                            try:
+                                import csv, io
+                                raw_txt = zf.read(info).decode("utf-8-sig", errors="replace")
+                                rows = list(csv.reader(io.StringIO(raw_txt)))
+                                if len(rows) < 2:
+                                    issues.append(f"EMPTY/HEADER-ONLY CSV IN ZIP {p}::{info.filename} ({len(rows)} line(s))")
+                                else:
+                                    ncols = len(rows[0])
+                                    bad_w = sum(1 for r in rows[1:] if r and len(r) != ncols)
+                                    if bad_w:
+                                        issues.append(f"MALFORMED CSV ROW WIDTH IN ZIP {p}::{info.filename}: {bad_w} row(s) != {ncols} cols")
+                                    member_notes.append(f"{info.filename}({len(rows)-1}r×{ncols}c)")
+                            except Exception as exc:
+                                issues.append(f"INVALID CSV IN ZIP {p}::{info.filename}: {exc}")
+                        elif mext == ".pdf":
+                            if not zf.read(info)[:8].startswith(b"%PDF-"):
+                                issues.append(f"INVALID PDF IN ZIP {p}::{info.filename}")
+                        elif mext in (".xlsx", ".xlsm"):
+                            try:
+                                import io, openpyxl
+                                bio = io.BytesIO(zf.read(info))
+                                wb_f = openpyxl.load_workbook(bio, data_only=False, read_only=True)
+                                bio.seek(0)
+                                wb_v = openpyxl.load_workbook(bio, data_only=True, read_only=True)
+                                zerrs, zunc = [], 0
+                                for sn in wb_f.sheetnames:
+                                    for r_i, (rf, rv) in enumerate(zip(wb_f[sn].iter_rows(values_only=True), wb_v[sn].iter_rows(values_only=True)), 1):
+                                        if r_i > 2000:
+                                            break
+                                        for c_i, (vf, vv) in enumerate(zip(rf, rv), 1):
+                                            if isinstance(vv, str) and vv.strip() in EXCEL_ERRORS:
+                                                zerrs.append(f"{sn}!R{r_i}C{c_i}={vv.strip()}")
+                                            elif isinstance(vf, str) and vf.startswith("=") and vv is None:
+                                                zunc += 1
+                                wb_f.close(); wb_v.close()
+                                if zerrs:
+                                    issues.append(f"EXCEL FORMULA ERRORS IN ZIP {p}::{info.filename}: {', '.join(zerrs[:10])}")
+                                if zunc > 0 and has_libreoffice:
+                                    issues.append(f"EXCEL UNCACHED FORMULAS IN ZIP {p}::{info.filename}: {zunc} cell(s)")
+                            except ImportError:
+                                pass
+                            except Exception as exc:
+                                issues.append(f"INVALID XLSX IN ZIP {p}::{info.filename}: {exc}")
+                    extra_m = f" [{', '.join(member_notes[:10])}]" if member_notes else ""
+                    details.append(f"ZIP `{p}` ({sz}B): {len(names)} member(s): {', '.join(names[:20])}{extra_m}")
         except Exception as exc:
             issues.append(f"INVALID ZIP {p}: {exc}")
 
