@@ -755,9 +755,22 @@ async def search_documents(
 ) -> str:
   """Searches regex `query` across PDF, DOCX, XLSX, EML, SEC, and text project files."""
   search_root = _resolve(session, root) if root else session.workdir
+  b64 = base64.b64encode(SEARCH_DOCS_SCRIPT.encode("utf-8")).decode("ascii")
+  payload = json.dumps({
+      "query": query,
+      "root": search_root,
+      "max_hits": int(max(1, min(60, max_hits))),
+  })
+  wrapped = (
+      "import base64, json, sys\n"
+      "cfg = json.load(sys.stdin)\n"
+      "sys.argv = ['search', cfg['query'], cfg['root'], str(cfg['max_hits'])]\n"
+      f"exec(base64.b64decode('{b64}').decode())\n"
+  )
+  wb64 = base64.b64encode(wrapped.encode("utf-8")).decode("ascii")
   cmd = (
-      f"python3 -c {json.dumps(SEARCH_DOCS_SCRIPT)} "
-      f"{json.dumps(query)} {json.dumps(search_root)} {int(max(1, min(60, max_hits)))}"
+      f"python3 -c 'import base64; exec(base64.b64decode(\"{wb64}\").decode())'"
+      f" <<'__PLE_SEARCH_EOF__'\n{payload}\n__PLE_SEARCH_EOF__"
   )
   res = await session.exec(cmd, timeout_sec=90)
   if res.get("exit_code") != 0 or not res.get("output"):

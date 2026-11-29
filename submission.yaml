@@ -11,6 +11,6 @@ env:
   ENABLE_VISION: '1'
   ENABLE_AUDIT_GATE: '1'
   ENABLE_VERIFIER: '1'
-  MAX_VERIFY_ROUNDS: '2'
+  MAX_VERIFY_ROUNDS: '1'
   OFFLOAD_CHARS: '14000'
 model_base_url: https://api.openai.com/v1

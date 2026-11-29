@@ -18,6 +18,7 @@ invoking the Independent Adversarial Verifier:
 
 from __future__ import annotations
 
+import base64
 import json
 from typing import Any
 
@@ -175,7 +176,7 @@ async def run_deterministic_audit(
     if r and r not in roots:
       roots.append(r)
 
-  # Keep argv well under OS ARG_MAX by passing compact snapshot via stdin
+  # Pass both script and payload via base64 / stdin so shell quoting never fails
   payload = json.dumps({"baseline": baseline_snapshot, "roots": roots})
   wrapped = (
       "import json, sys\n"
@@ -183,8 +184,10 @@ async def run_deterministic_audit(
       "sys.argv = ['audit', json.dumps(data['baseline']), json.dumps(data['roots'])]\n"
       + AUDIT_SCRIPT
   )
+  b64_script = base64.b64encode(wrapped.encode("utf-8")).decode("ascii")
   cmd = (
-      f"python3 -c {json.dumps(wrapped)} <<'__PLE_AUDIT_EOF__'\n"
+      f"python3 -c 'import base64; exec(base64.b64decode(\"{b64_script}\").decode())'"
+      f" <<'__PLE_AUDIT_EOF__'\n"
       f"{payload}\n__PLE_AUDIT_EOF__"
   )
   try:

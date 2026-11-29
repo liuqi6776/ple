@@ -14,6 +14,7 @@ the model immediately sees:
 
 from __future__ import annotations
 
+import base64
 import json
 from typing import Any
 
@@ -125,7 +126,8 @@ async def run_recon(
     `(manifest_markdown, baseline_snapshot, total_file_count)` where
     `baseline_snapshot` maps `filepath -> [size, mtime]`.
   """
-  cmd = f"python3 -c {json.dumps(RECON_SCRIPT)}"
+  b64 = base64.b64encode(RECON_SCRIPT.encode("utf-8")).decode("ascii")
+  cmd = f"python3 -c 'import base64; exec(base64.b64decode(\"{b64}\").decode())'"
   try:
     res = await session.exec(cmd, timeout_sec=30)
   except (taskbridge.TaskError, Exception) as exc:

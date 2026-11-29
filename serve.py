@@ -56,7 +56,7 @@ ENABLE_RECON = os.environ.get("ENABLE_RECON", "1") == "1"
 ENABLE_VISION = os.environ.get("ENABLE_VISION", "1") == "1"
 ENABLE_AUDIT_GATE = os.environ.get("ENABLE_AUDIT_GATE", "1") == "1"
 ENABLE_VERIFIER = os.environ.get("ENABLE_VERIFIER", "1") == "1"
-MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "2"))
+MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "1"))
 
 CONTEXT_FULL = re.compile(
     r"context.?(length|window|size|limit)|maximum context|too many"
@@ -1693,7 +1693,7 @@ class PLEApexHarness:
             else max(finish_margin, left * 0.50 if left > 900 else finish_margin)
         )
         verdict = await verifier.run_until_answer(
-            reserve=ver_reserve, update_final=False, max_turns=25
+            reserve=ver_reserve, update_final=False, max_turns=14
         )
         await self.session.log(f"verifier round {round_idx + 1}: {verdict[:800]}")
 
@@ -1712,10 +1712,14 @@ class PLEApexHarness:
         self.shared_state["phase"] = "FIX"
         worker.append_user(
             "An independent Principal Engineer audited your deliverables and"
-            f" returned:\n\n{verdict_clean}\n\nResolve EVERY `[CRITICAL G=0]`"
-            " issue first, then address high-impact `[OPTIMIZATION O']` and"
-            " `[MINOR]` items, re-verify your outputs, and reply with your"
-            " updated complete final summary."
+            f" returned:\n\n{verdict_clean}\n\nVerify each item against the"
+            " primary source files; resolve every confirmed `[CRITICAL G=0]`"
+            " defect and high-impact `[OPTIMIZATION O']` opportunity (do not"
+            " break already-verified constraints if a reviewer item rests on a"
+            " misreading). After verifying your final outputs, reply with a"
+            " clean, authoritative final engineering summary of the delivered"
+            " files, MCP actions, and verified key numbers with units (do not"
+            " include internal reviewer tags such as `FIX_REQUIRED`)."
         )
         summary = (
             await worker.run_until_answer(
