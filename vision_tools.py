@@ -20,9 +20,9 @@ import posixpath
 from typing import Any
 
 import docx
-import fitz  # PyMuPDF
 import openpyxl
 from PIL import Image
+import pymupdf as fitz
 import taskbridge
 
 MAX_IMAGE_DIM = 1600

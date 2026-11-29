@@ -30,6 +30,17 @@ MODEL_PRICING_PER_M: dict[str, tuple[float, float, float]] = {
     "gpt-oss-120b": (0.09, 0.36, 0.09),
     "glm-5.2": (1.40, 4.40, 0.14),
     "llama-4-maverick": (0.35, 1.15, 0.35),
+    # OpenAI GPT-6 / GPT-5 local-dev pricing (<=272K standard tier)
+    "gpt-6.2-astra": (8.00, 40.00, 0.40),
+    "gpt-6-astra": (10.00, 50.00, 1.00),
+    "gpt-6.2-sol": (2.00, 10.00, 0.10),
+    "gpt-6.1-sol": (2.00, 10.00, 0.10),
+    "gpt-6-sol": (2.00, 10.00, 0.20),
+    "gpt-6.1-terra": (1.00, 5.00, 0.05),
+    "gpt-6-luna": (0.10, 0.50, 0.01),
+    "gpt-5.6-terra": (2.00, 12.00, 0.20),
+    "gpt-5.4-mini": (0.75, 4.50, 0.075),
+    "gpt-5.4-nano": (0.20, 1.25, 0.02),
 }
 
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")

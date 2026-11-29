@@ -1,5 +1,5 @@
 name: ple-apex
-model_api: google-cloud/gemini-4-neon
+model_api: openai/gpt-6-luna
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
