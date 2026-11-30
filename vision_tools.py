@@ -675,23 +675,38 @@ TEXT_EXTS = {".md", ".txt", ".csv", ".json", ".yaml", ".yml", ".xml", ".sec", ".
 
 hits = []
 scanned = 0
+scanned_pdfs = []
+truncated_count = 0
+MAX_HITS_PER_FILE = 2
 
 def snippet(text, m):
     s = max(0, m.start() - 90)
     e = min(len(text), m.end() + 140)
     return text[s:e].replace("\n", " ").replace("\r", " ").strip()
 
+def add_hit(fpath, loc, snip):
+    global truncated_count
+    if len(hits) < max_hits:
+        hits.append({"path": fpath, "loc": loc, "snippet": snip})
+    else:
+        truncated_count += 1
+
 def search_pdf(fpath):
     try:
         import pymupdf
         doc = pymupdf.open(fpath)
+        total_chars = 0
+        file_hits = 0
         for i, page in enumerate(doc, 1):
             txt = page.get_text("text") or ""
-            m = pat.search(txt)
-            if m:
-                hits.append({"path": fpath, "loc": f"p.{i}/{len(doc)}", "snippet": snippet(txt, m)})
-                if len(hits) >= max_hits:
-                    break
+            total_chars += len(txt.strip())
+            if file_hits < MAX_HITS_PER_FILE:
+                m = pat.search(txt)
+                if m:
+                    add_hit(fpath, f"p.{i}/{len(doc)}", snippet(txt, m))
+                    file_hits += 1
+        if len(doc) > 0 and total_chars < 50:
+            scanned_pdfs.append(f"{fpath} ({len(doc)}p)")
         doc.close()
         return
     except Exception:
@@ -699,63 +714,83 @@ def search_pdf(fpath):
     try:
         import pypdf
         reader = pypdf.PdfReader(fpath)
+        total_chars = 0
+        file_hits = 0
         for i, page in enumerate(reader.pages, 1):
             txt = page.extract_text() or ""
-            m = pat.search(txt)
-            if m:
-                hits.append({"path": fpath, "loc": f"p.{i}/{len(reader.pages)}", "snippet": snippet(txt, m)})
-                if len(hits) >= max_hits:
-                    break
+            total_chars += len(txt.strip())
+            if file_hits < MAX_HITS_PER_FILE:
+                m = pat.search(txt)
+                if m:
+                    add_hit(fpath, f"p.{i}/{len(reader.pages)}", snippet(txt, m))
+                    file_hits += 1
+        if len(reader.pages) > 0 and total_chars < 50:
+            scanned_pdfs.append(f"{fpath} ({len(reader.pages)}p)")
         return
     except Exception:
         pass
     if shutil.which("pdftotext"):
         try:
             out = subprocess.run(["pdftotext", fpath, "-"], capture_output=True, text=True, timeout=15).stdout
+            if len(out.strip()) < 50:
+                scanned_pdfs.append(fpath)
+            file_hits = 0
             for i, page_txt in enumerate(out.split("\x0c"), 1):
+                if file_hits >= MAX_HITS_PER_FILE:
+                    break
                 m = pat.search(page_txt)
                 if m:
-                    hits.append({"path": fpath, "loc": f"p.{i}", "snippet": snippet(page_txt, m)})
-                    if len(hits) >= max_hits:
-                        break
+                    add_hit(fpath, f"p.{i}", snippet(page_txt, m))
+                    file_hits += 1
         except Exception:
             pass
 
 def search_docx(fpath):
     try:
         with zipfile.ZipFile(fpath) as zf:
-            xml = zf.read("word/document.xml").decode("utf-8", errors="replace")
-        txt = re.sub(r"<[^>]+>", " ", xml)
+            xml_parts = [
+                n for n in zf.namelist()
+                if n == "word/document.xml"
+                or (n.startswith("word/") and n.endswith(".xml") and any(k in n for k in ("header", "footer", "comments", "footnotes")))
+            ]
+            combined = []
+            for part in xml_parts:
+                xml = zf.read(part).decode("utf-8", errors="replace")
+                combined.append(re.sub(r"<[^>]+>", " ", xml))
+        txt = "\n".join(combined)
         m = pat.search(txt)
         if m:
-            hits.append({"path": fpath, "loc": "docx", "snippet": snippet(txt, m)})
+            add_hit(fpath, "docx", snippet(txt, m))
     except Exception:
         pass
 
 def search_xlsx(fpath):
     try:
         import openpyxl
-        wb = openpyxl.load_workbook(fpath, data_only=True, read_only=True)
-        for sname in wb.sheetnames:
-            for r_idx, row in enumerate(wb[sname].iter_rows(values_only=True), 1):
-                if r_idx > 1500:
+        file_hits = 0
+        for data_only in (True, False):
+            wb = openpyxl.load_workbook(fpath, data_only=data_only, read_only=True)
+            for sname in wb.sheetnames:
+                if file_hits >= MAX_HITS_PER_FILE:
                     break
-                line = " | ".join(str(c) for c in row if c is not None)
-                m = pat.search(line)
-                if m:
-                    hits.append({"path": fpath, "loc": f"{sname}!R{r_idx}", "snippet": snippet(line, m)})
-                    break
-            if len(hits) >= max_hits:
+                for r_idx, row in enumerate(wb[sname].iter_rows(values_only=True), 1):
+                    if r_idx > 2500:
+                        break
+                    line = " | ".join(str(c) for c in row if c is not None)
+                    m = pat.search(line)
+                    if m:
+                        add_hit(fpath, f"{sname}!R{r_idx}", snippet(line, m))
+                        file_hits += 1
+                        break
+            wb.close()
+            if file_hits > 0:
                 break
-        wb.close()
     except Exception:
         pass
 
 for dirpath, dirnames, filenames in os.walk(root):
     dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".ple"))
     for fname in sorted(filenames):
-        if len(hits) >= max_hits:
-            break
         fpath = os.path.join(dirpath, fname)
         ext = os.path.splitext(fname)[1].lower()
         try:
@@ -776,7 +811,7 @@ for dirpath, dirnames, filenames in os.walk(root):
                     txt = ef.read().decode("utf-8", errors="replace")
                 m = pat.search(txt)
                 if m:
-                    hits.append({"path": fpath, "loc": "eml", "snippet": snippet(txt, m)})
+                    add_hit(fpath, "eml", snippet(txt, m))
             except Exception:
                 pass
         elif ext in TEXT_EXTS:
@@ -786,11 +821,11 @@ for dirpath, dirnames, filenames in os.walk(root):
                 m = pat.search(txt)
                 if m:
                     line_no = txt.count("\n", 0, m.start()) + 1
-                    hits.append({"path": fpath, "loc": f"L{line_no}", "snippet": snippet(txt, m)})
+                    add_hit(fpath, f"L{line_no}", snippet(txt, m))
             except Exception:
                 pass
 
-print(json.dumps({"scanned": scanned, "hits": hits}, ensure_ascii=False))
+print(json.dumps({"scanned": scanned, "hits": hits, "truncated_count": truncated_count, "scanned_pdfs": scanned_pdfs[:25]}, ensure_ascii=False))
 """
 
 
@@ -798,7 +833,7 @@ async def search_documents(
     session: taskbridge.Session,
     query: str,
     root: str | None = None,
-    max_hits: int = 35,
+    max_hits: int = 50,
 ) -> str:
   """Searches regex `query` across PDF, DOCX, XLSX, EML, SEC, and text project files."""
   search_root = _resolve(session, root) if root else session.workdir
@@ -806,7 +841,7 @@ async def search_documents(
   payload = json.dumps({
       "query": query,
       "root": search_root,
-      "max_hits": int(max(1, min(60, max_hits))),
+      "max_hits": int(max(1, min(120, max_hits))),
   })
   wrapped = (
       "import base64, json, sys\n"
@@ -829,14 +864,23 @@ async def search_documents(
     return f"error: unparseable search output: {raw[:500]}"
 
   hits = data.get("hits") or []
+  trunc = int(data.get("truncated_count") or 0)
+  scanned_pdfs = data.get("scanned_pdfs") or []
   lines = [
-      f"Document search for `{query}` under `{search_root}`: {len(hits)} match(es) across {data.get('scanned', 0)} file(s)"
+      f"Document search for `{query}` under `{search_root}`: {len(hits)} shown"
+      + (f" (+{trunc} more truncated; refine query)" if trunc else "")
+      + f" across ALL {data.get('scanned', 0)} file(s) (max 2 hits/file)"
   ]
   for h in hits:
     lines.append(f"- `{h['path']}` ({h['loc']}): {h['snippet']}")
+  if scanned_pdfs:
+    lines.append(
+        "\n⚠️ **Unsearchable Scanned / Image-Only PDFs (<50 text chars — MUST inspect visually with `inspect_pdf_pages` if relevant!)**: "
+        + ", ".join(f"`{p}`" for p in scanned_pdfs)
+    )
   if not hits:
     lines.append(
-        "(no text matches; note scanned raster PDFs/PNGs require visual inspection via inspect_pdf_pages/inspect_image)"
+        "(no text matches; check any scanned PDFs listed above or PNGs visually via inspect_pdf_pages/inspect_image)"
     )
   return "\n".join(lines)
 

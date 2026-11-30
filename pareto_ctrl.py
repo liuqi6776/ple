@@ -51,15 +51,11 @@ MODEL_PRICING_PER_M: dict[str, tuple[float, float, float]] = {
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
 NO_EFFORT_MODELS = ("gemma", "llama")
 NO_MEDIUM_EFFORT_MODELS = ("deepseek",)
+# Only purely administrative/metadata tools stay at low reasoning effort.
+# Tools that return dense primary engineering data (read_file, inspect_spreadsheet,
+# inspect_docx, inspect_dxf, inspect_email, inspect_ifc, search_documents) MUST
+# NOT drop the next analytical turn to `low` effort.
 LOW_EFFORT_TOOLS = frozenset({
-    "read_file",
-    "inspect_spreadsheet",
-    "inspect_docx",
-    "inspect_dxf",
-    "inspect_email",
-    "inspect_pdf_vectors",
-    "inspect_ifc",
-    "search_documents",
     "mcp_find",
     "update_contract",
 })
@@ -259,9 +255,7 @@ class ParetoTracker:
     if phase_up == "DISCOVERY":
       if is_pure_read_io:
         return "low"
-      if is_active_eng or turn_index >= 18:
-        return "high"
-      return self.normalize_effort("medium", prefer_high=False)
+      return "high"
     if phase_up in ("DELIVER", "AUDIT"):
       if is_pure_read_io:
         return "low"
