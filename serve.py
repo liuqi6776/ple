@@ -212,7 +212,7 @@ VISION_AND_OFFICE_TOOLS = [
             "description": "Optional normalized [x0, y0, x1, y1] zoom box in [0,1].",
         },
         include_text={"type": "boolean", "description": "Include extracted text (default true)."},
-        grid={"type": "boolean", "description": "Overlay [0..1] coordinate grid (default true on full page, false when cropped)."},
+        grid={"type": "boolean", "description": "Optional [0..1] coordinate grid overlay (default false; set true only if you want grid ticks for cropping)."},
     ),
     make_tool(
         "inspect_pdf_vectors",
@@ -236,7 +236,7 @@ VISION_AND_OFFICE_TOOLS = [
             "items": {"type": "number"},
             "description": "Optional normalized [x0, y0, x1, y1] zoom box in [0,1].",
         },
-        grid={"type": "boolean", "description": "Overlay [0..1] coordinate grid (default true on full image, false when cropped)."},
+        grid={"type": "boolean", "description": "Optional [0..1] coordinate grid overlay (default false; set true only if you want grid ticks for cropping)."},
     ),
     make_tool(
         "inspect_ifc",
@@ -948,12 +948,12 @@ class RoleRunner:
           )
       if (
           self.role == "worker"
-          and self.visual_call_count >= 24
+          and self.visual_call_count >= 48
           and not self._visual_nudged
       ):
         self._visual_nudged = True
         reminders.append(
-            "Efficiency tip: 24+ visual inspections used — switch to programmatic extraction (inspect_pdf_vectors, inspect_dxf, or Python scripts in /tmp/ple_work/) for bulk counting/measurement and reserve visual crops for targeted verification"
+            "Efficiency tip: 48+ visual inspections used — combine targeted visual verification with inspect_pdf_vectors, inspect_dxf, or Python verification scripts in /tmp/ple_work/ to complete deliverables accurately within budget"
         )
       if reminders:
         note_str = "\n[" + " | ".join(reminders) + "]"
@@ -1468,6 +1468,16 @@ class RoleRunner:
           self.shared.setdefault("mcp_calls", []).append(name)
         norm_args = normalize_mcp_args(t.get("inputSchema") or {}, args)
         out = await server.call(t["name"], norm_args)
+        if re.search(
+            r"validation error|invalid params|field required|missing required|unexpected keyword",
+            out,
+            re.I,
+        ):
+          schema_str = json.dumps(t.get("inputSchema") or {}, ensure_ascii=False)[:1500]
+          out = (
+              f"{out}\n[Expected inputSchema for `{name}`: {schema_str}"
+              " — retry immediately with the exact required parameter names/types]"
+          )
         return await self._maybe_offload("mcp", out), []
 
       if name == "mcp_find":
@@ -1960,7 +1970,7 @@ class PLEApexHarness:
       if not out or out == "(no content)":
         continue
       indexed_names.append(full_name.split("__", 1)[-1])
-      sections.append(f"### `{full_name}`\n```\n{clip(out, 2200)}\n```")
+      sections.append(f"### `{full_name}`\n```\n{clip(out, 4500)}\n```")
     if not sections:
       return ""
     await self.session.log(

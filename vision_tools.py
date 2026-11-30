@@ -244,7 +244,7 @@ async def inspect_pdf_pages(
   """Renders PDF pages (with optional zoom crop & [0..1] coordinate grid) and extracts text."""
   full_path = _resolve(session, path)
   crop_box = _validate_crop(crop)
-  show_grid = (crop_box is None) if grid is None else bool(grid)
+  show_grid = bool(grid)
   dpi = max(72, min(300, int(dpi or 150)))
   if crop_box and dpi < 220:
     dpi = 240  # Crisp callout/dimension reading when zoomed in
@@ -310,7 +310,13 @@ async def inspect_pdf_pages(
         notes.append("(no embedded text layer; inspect attached rendered image)")
   doc.close()
   notes.append(
-      "\n[Visual frame(s) attached below. Read exact [0.0..1.0] coordinates from the red grid border to pass `crop=[x0,y0,x1,y1]` on first try.]"
+      "\n[Visual frame(s) attached below."
+      + (
+          " Read exact [0.0..1.0] coordinates from the grid border to pass `crop=[x0,y0,x1,y1]`."
+          if show_grid
+          else " Use `crop=[x0,y0,x1,y1]` (or `grid=true` / `inspect_pdf_vectors`) to zoom into fine callouts or schedules."
+      )
+      + "]"
   )
   return "\n".join(notes), images
 
@@ -324,7 +330,7 @@ async def inspect_image(
   """Loads a PNG/JPEG/TIFF/WEBP image from the task container (optionally cropped/gridded)."""
   full_path = _resolve(session, path)
   crop_box = _validate_crop(crop)
-  show_grid = (crop_box is None) if grid is None else bool(grid)
+  show_grid = bool(grid)
   raw = await session.read_file(full_path)
   try:
     img = Image.open(io.BytesIO(raw))
@@ -1043,13 +1049,49 @@ for i in range(len(boxes)):
     if len(clashes) >= 40:
         break
 
+# Also compute universal BIM vertical clearance summary (lowest MEP soffit vs floor slab,
+# and tightest vertical gaps between horizontally overlapping MEP elements)
+vert_gaps = []
+mep_boxes = [(c, nm, b) for c, nm, g, b in boxes if g == "mep"]
+for i in range(len(mep_boxes)):
+    c1, n1, b1 = mep_boxes[i]
+    for j in range(i + 1, len(mep_boxes)):
+        c2, n2, b2 = mep_boxes[j]
+        ox = min(b1[3], b2[3]) - max(b1[0], b2[0])
+        oy = min(b1[4], b2[4]) - max(b1[1], b2[1])
+        if ox <= 0.05 or oy <= 0.05:
+            continue
+        # Positive gap_z means vertically separated; negative means vertical overlap
+        gap_z = max(b1[2] - b2[5], b2[2] - b1[5])
+        if -0.02 <= gap_z <= 0.60:
+            vert_gaps.append({
+                "a": f"{c1}({n1})",
+                "b": f"{c2}({n2})",
+                "same_class": c1 == c2,
+                "gap_z_mm": round(gap_z * 1000.0, 1),
+                "xy_overlap_m": [round(ox, 3), round(oy, 3)],
+                "z_a": [round(b1[2], 3), round(b1[5], 3)],
+                "z_b": [round(b2[2], 3), round(b2[5], 3)],
+            })
+vert_gaps.sort(key=lambda x: x["gap_z_mm"])
+
+slab_tops = [b[5] for c, _, _, b in boxes if c == "IfcSlab" and b[5] < 1.5]
+floor_z = max(slab_tops) if slab_tops else 0.0
+mep_z_mins = [b[2] for _, _, b in mep_boxes if b[2] > floor_z + 0.5]
+lowest_overhead_mep = round(min(mep_z_mins), 3) if mep_z_mins else None
+clear_headroom_m = round(lowest_overhead_mep - floor_z, 3) if lowest_overhead_mep is not None else None
+
 print(json.dumps({
     "schema": model.schema,
     "counts": counts,
     "geom_checked": len(boxes),
     "z_bands_m": {k: [round(v[0], 3), round(v[1], 3)] for k, v in sorted(z_bands.items())},
+    "floor_top_z_m": round(floor_z, 3),
+    "lowest_overhead_mep_z_m": lowest_overhead_mep,
+    "implied_clear_headroom_m": clear_headroom_m,
     "clash_count": len(clashes),
     "clashes": clashes,
+    "tightest_mep_vert_gaps": vert_gaps[:15],
 }, ensure_ascii=False))
 """
 
@@ -1087,8 +1129,13 @@ async def inspect_ifc(
   lines = [
       f"IFC `{full_path}` | schema={data.get('schema')} | 3D shapes checked={data.get('geom_checked')} | clearance_margin={clearance_mm:.1f}mm",
       f"Cross-Category Clashes / Clearance Violations: **{data.get('clash_count', 0)}**",
-      "\n### Entity Counts & Z-Elevation Bands (meters):",
   ]
+  if data.get("implied_clear_headroom_m") is not None:
+    lines.append(
+        f"Overhead MEP Clear Headroom: lowest overhead MEP soffit Z=`{data.get('lowest_overhead_mep_z_m')} m`"
+        f" above floor top Z=`{data.get('floor_top_z_m')} m` -> **`{data.get('implied_clear_headroom_m')} m` clear height**"
+    )
+  lines.append("\n### Entity Counts & Z-Elevation Bands (meters):")
   counts = data.get("counts") or {}
   z_bands = data.get("z_bands_m") or {}
   for cls in sorted(counts):
@@ -1101,6 +1148,14 @@ async def inspect_ifc(
     for c in clashes[:25]:
       lines.append(
           f"  - `{c['a']}` x `{c['b']}` | overlap={c['overlap_m']} m | z={c['z_m']} m"
+      )
+  vgaps = data.get("tightest_mep_vert_gaps") or []
+  if vgaps:
+    lines.append("\n### Tightest Vertical Gaps Between Horizontally Overlapping MEP Tiers (<= 600 mm):")
+    for vg in vgaps[:15]:
+      tag = "same-class" if vg.get("same_class") else "cross-class"
+      lines.append(
+          f"  - [{tag}] `{vg['a']}` vs `{vg['b']}` | gap_z=`{vg['gap_z_mm']} mm` | z_a={vg['z_a']} z_b={vg['z_b']} | xy_ov={vg['xy_overlap_m']} m"
       )
   return "\n".join(lines)
 

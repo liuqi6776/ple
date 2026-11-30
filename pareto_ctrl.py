@@ -244,10 +244,8 @@ class ParetoTracker:
     is_active_eng = is_write_code or ("bash" in last_tool_names)
 
     if has_new_images:
-      # First visual intake or visual+code synthesis gets `high`; repeated
-      # multi-sheet visual scanning uses `medium` to avoid thinking-token bloat.
-      if is_visual_only and (phase_up == "DISCOVERY" or turn_index >= 4):
-        return self.normalize_effort("medium", prefer_high=False)
+      # Visual drawing inspection & symbol counting are high-precision tasks;
+      # always keep active multimodal turns at `high` effort.
       return "high"
 
     if phase_up == "FIX":
@@ -257,19 +255,12 @@ class ParetoTracker:
     if phase_up in ("DESIGN", "COMPUTE", "OPTIMIZE"):
       if is_pure_read_io:
         return "low"
-      if is_visual_only:
-        return self.normalize_effort("medium", prefer_high=False)
       return "high"
     if phase_up == "DISCOVERY":
       if is_pure_read_io:
         return "low"
-      if is_write_code:
-        return "high"
       if is_active_eng or turn_index >= 18:
-        # On models supporting `medium` (Gemini 4 / GPT-6 / Claude), keep routine
-        # discovery bash probes at `medium` until DESIGN/COMPUTE; on models
-        # without `medium` (DeepSeek), promote to `high` to prevent starvation.
-        return self.normalize_effort("medium", prefer_high=True)
+        return "high"
       return self.normalize_effort("medium", prefer_high=False)
     if phase_up in ("DELIVER", "AUDIT"):
       if is_pure_read_io:
