@@ -11,8 +11,10 @@ WORKER_SYSTEM = """You are a licensed principal physical engineer (structural, c
 ## Available Tools
 - `bash`: Run shell/Python commands inside the task container (keep scratch/temp files under `/tmp/ple_work/`, NEVER pollute deliverable folders!).
 - `read_file`, `write_file`, `edit_file`: Fast text file operations in the task container.
-- `inspect_pdf_pages`: Render PDF pages (or zoomed normalized crops `[x0, y0, x1, y1]`) to inspect engineering drawings, callouts, schedules, title blocks, and redline markups visually alongside extracted text.
-- `inspect_image`: Visually inspect PNG/JPG drawings, plotted cross-sections, clash diagrams, or rendered deliverable previews (with optional zoom crop).
+- `inspect_pdf_pages`: Render PDF pages (with an automatic `[0.0..1.0]` normalized coordinate grid on full sheets, or zoomed crops `[x0, y0, x1, y1]`) to inspect engineering drawings, callouts, schedules, title blocks, and redline markups visually alongside extracted text.
+- `inspect_pdf_vectors`: Extract exact normalized `[x0, y0, x1, y1]` text block coordinates (with optional regex filter), colored vector markup/redline regions, and embedded vector tables directly from a PDF page before cropping.
+- `inspect_image`: Visually inspect PNG/JPG drawings (with automatic `[0.0..1.0]` coordinate grid on full sheets), plotted cross-sections, clash diagrams, or rendered deliverable previews (with optional zoom crop).
+- `inspect_ifc`: Run a deterministic 3D geometry check on any `.ifc` BIM model—reporting entity counts, Z-elevation bands per IFC class, and cross-category 3D bounding-box clashes/clearance violations.
 - `inspect_spreadsheet`: Inspect `.xlsx`/`.xlsm` sheets showing BOTH formulas and cached values while automatically auditing for `#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`, `#NUM!`.
 - `inspect_docx`: Extract paragraphs and tables cleanly from Word `.docx` files.
 - `inspect_dxf`: Parse AutoCAD `.dxf` drawings—extracting units, layers, bounding box, block counts, dimensions, text/MTEXT annotations, and polyline lengths per layer.

@@ -27,7 +27,7 @@ from typing import Any
 import docx
 import ezdxf
 import openpyxl
-from PIL import Image
+from PIL import Image, ImageDraw
 import pymupdf as fitz
 import taskbridge
 
@@ -77,6 +77,39 @@ def _parse_pages(spec: str, total_pages: int) -> list[int]:
       if 1 <= p <= total_pages and (p - 1) not in indices:
         indices.append(p - 1)
   return indices[:MAX_PAGES_PER_CALL]
+
+
+def _overlay_coord_grid(img: Image.Image) -> Image.Image:
+  """Draws subtle [0.0..1.0] normalized coordinate grid ticks & labels for precise cropping."""
+  base = img.convert("RGBA")
+  w, h = base.size
+  if w < 180 or h < 180:
+    return img
+  overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+  draw = ImageDraw.Draw(overlay)
+  line_rgba = (220, 40, 40, 75)
+  bg_rgba = (255, 255, 255, 210)
+  txt_rgba = (180, 20, 20, 245)
+
+  for step in range(1, 10):
+    frac = step / 10.0
+    x = int(round(frac * w))
+    y = int(round(frac * h))
+    draw.line([(x, 0), (x, h)], fill=line_rgba, width=1)
+    draw.line([(0, y), (w, y)], fill=line_rgba, width=1)
+    lbl = f"{frac:.1f}"
+    # Top & bottom X labels
+    draw.rectangle([x - 12, 2, x + 14, 15], fill=bg_rgba)
+    draw.text((x - 10, 3), lbl, fill=txt_rgba)
+    draw.rectangle([x - 12, h - 16, x + 14, h - 3], fill=bg_rgba)
+    draw.text((x - 10, h - 15), lbl, fill=txt_rgba)
+    # Left & right Y labels
+    draw.rectangle([2, y - 7, 26, y + 6], fill=bg_rgba)
+    draw.text((4, y - 6), lbl, fill=txt_rgba)
+    draw.rectangle([w - 27, y - 7, w - 3, y + 6], fill=bg_rgba)
+    draw.text((w - 25, y - 6), lbl, fill=txt_rgba)
+
+  return Image.alpha_composite(base, overlay).convert("RGB")
 
 
 def _encode_pil_png(img: Image.Image, max_dim: int = MAX_IMAGE_DIM) -> tuple[str, int, int]:
@@ -206,10 +239,12 @@ async def inspect_pdf_pages(
     dpi: int = 150,
     crop: list[float] | None = None,
     include_text: bool = True,
+    grid: bool | None = None,
 ) -> tuple[str, list[dict[str, str]]]:
-  """Renders PDF pages (with optional zoom crop) and extracts text."""
+  """Renders PDF pages (with optional zoom crop & [0..1] coordinate grid) and extracts text."""
   full_path = _resolve(session, path)
   crop_box = _validate_crop(crop)
+  show_grid = (crop_box is None) if grid is None else bool(grid)
   dpi = max(72, min(300, int(dpi or 150)))
   if crop_box and dpi < 220:
     dpi = 240  # Crisp callout/dimension reading when zoomed in
@@ -239,7 +274,7 @@ async def inspect_pdf_pages(
 
   notes = [
       f"PDF `{full_path}` — {total_pages} total page(s); rendered page(s) {[i + 1 for i in page_indices]} at {dpi} DPI"
-      + (f" with crop {crop_box}" if crop_box else "")
+      + (f" with crop {crop_box}" if crop_box else (" with [0..1] coord grid" if show_grid else ""))
   ]
   images: list[dict[str, str]] = []
   for idx in page_indices:
@@ -255,6 +290,8 @@ async def inspect_pdf_pages(
       )
     pix = page.get_pixmap(dpi=dpi, clip=clip_rect, alpha=False)
     img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+    if show_grid:
+      img = _overlay_coord_grid(img)
     url, rw, rh = _encode_pil_png(img)
     label = f"{full_path} p.{idx + 1}/{total_pages}" + (
         f" crop={list(crop_box)}" if crop_box else ""
@@ -273,7 +310,7 @@ async def inspect_pdf_pages(
         notes.append("(no embedded text layer; inspect attached rendered image)")
   doc.close()
   notes.append(
-      "\n[Visual frame(s) attached below for multimodal inspection. Use `crop=[x0,y0,x1,y1]` to zoom into tiny dimensions, schedules, or title blocks.]"
+      "\n[Visual frame(s) attached below. Read exact [0.0..1.0] coordinates from the red grid border to pass `crop=[x0,y0,x1,y1]` on first try.]"
   )
   return "\n".join(notes), images
 
@@ -282,10 +319,12 @@ async def inspect_image(
     session: taskbridge.Session,
     path: str,
     crop: list[float] | None = None,
+    grid: bool | None = None,
 ) -> tuple[str, list[dict[str, str]]]:
-  """Loads a PNG/JPEG/TIFF/WEBP image from the task container (optionally cropped)."""
+  """Loads a PNG/JPEG/TIFF/WEBP image from the task container (optionally cropped/gridded)."""
   full_path = _resolve(session, path)
   crop_box = _validate_crop(crop)
+  show_grid = (crop_box is None) if grid is None else bool(grid)
   raw = await session.read_file(full_path)
   try:
     img = Image.open(io.BytesIO(raw))
@@ -300,11 +339,13 @@ async def inspect_image(
         int(crop_box[2] * orig_w),
         int(crop_box[3] * orig_h),
     ))
+  if show_grid:
+    img = _overlay_coord_grid(img)
   url, rw, rh = _encode_pil_png(img)
   label = f"{full_path}" + (f" crop={list(crop_box)}" if crop_box else "")
   note = (
       f"Image `{full_path}` (original {orig_w}x{orig_h}px -> sent {rw}x{rh}px"
-      + (f", crop={list(crop_box)}" if crop_box else "")
+      + (f", crop={list(crop_box)}" if crop_box else (", [0..1] coord grid overlaid" if show_grid else ""))
       + "). Visual frame attached below."
   )
   return note, [{"label": label, "data_url": url}]
@@ -791,5 +832,275 @@ async def search_documents(
     lines.append(
         "(no text matches; note scanned raster PDFs/PNGs require visual inspection via inspect_pdf_pages/inspect_image)"
     )
+  return "\n".join(lines)
+
+
+async def inspect_pdf_vectors(
+    session: taskbridge.Session,
+    path: str,
+    page: int = 1,
+    query: str | None = None,
+) -> str:
+  """Extracts exact normalized text boxes [x0,y0,x1,y1], colored vector markups, and tables from a PDF page."""
+  full_path = _resolve(session, path)
+  read_res = await session.read_result(full_path)
+  if not read_res.get("ok"):
+    return f"error: cannot read {full_path}: {read_res.get('error')}"
+  if read_res.get("truncated"):
+    return (
+        f"error: {full_path} exceeds 10 MB; inspect vector text via bash python3 (pymupdf/pdfplumber)"
+        " or render pages with inspect_pdf_pages."
+    )
+  pdf_bytes = base64.b64decode(read_res["content_b64"])
+  try:
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+  except Exception as exc:
+    return f"error: cannot open PDF {full_path}: {exc}"
+
+  try:
+    total = len(doc)
+    p_idx = max(0, min(total - 1, int(page or 1) - 1))
+    pg = doc[p_idx]
+    w, h = float(pg.rect.width or 1.0), float(pg.rect.height or 1.0)
+    pat = re.compile(query, re.I) if query else None
+
+    lines = [
+        f"PDF Vector Inspector `{full_path}` — page {p_idx + 1}/{total} ({w:.0f}x{h:.0f} pt)"
+        + (f" | filter=`{query}`" if query else "")
+    ]
+
+    # 1. Text blocks with normalized [x0, y0, x1, y1] coordinates for exact cropping
+    blocks = pg.get_text("blocks") or []
+    matched_blocks = []
+    for b in blocks:
+      if len(b) < 5:
+        continue
+      x0, y0, x1, y1, txt = b[0], b[1], b[2], b[3], str(b[4] or "").strip()
+      if not txt:
+        continue
+      clean = re.sub(r"\s+", " ", txt)
+      if pat and not pat.search(clean):
+        continue
+      box = [round(x0 / w, 3), round(y0 / h, 3), round(x1 / w, 3), round(y1 / h, 3)]
+      matched_blocks.append((box, clean[:140]))
+    lines.append(f"\n### Text Blocks ({len(matched_blocks)} matched, showing up to 55):")
+    for box, snippet in matched_blocks[:55]:
+      lines.append(f"  - `crop={box}`: {snippet}")
+
+    # 2. Colored vector drawings (redlines / revision clouds / colored discipline overlays)
+    try:
+      drawings = pg.get_drawings() or []
+      colored_boxes = []
+      for d in drawings:
+        col = d.get("color") or d.get("fill")
+        if not col or len(col) < 3:
+          continue
+        r, g, b_c = float(col[0]), float(col[1]), float(col[2])
+        # Non-grayscale stroke/fill (redlines, blue/green/orange markups)
+        if max(r, g, b_c) - min(r, g, b_c) > 0.25:
+          rect = d.get("rect")
+          if rect and rect.width > 3 and rect.height > 3:
+            box = [
+                round(max(0.0, rect.x0 / w), 3),
+                round(max(0.0, rect.y0 / h), 3),
+                round(min(1.0, rect.x1 / w), 3),
+                round(min(1.0, rect.y1 / h), 3),
+            ]
+            colored_boxes.append((f"rgb({r:.1f},{g:.1f},{b_c:.1f})", box))
+      if colored_boxes:
+        lines.append(f"\n### Colored Vector Markups / Drawings ({len(colored_boxes)} found, sample):")
+        for rgb_s, box in colored_boxes[:20]:
+          lines.append(f"  - {rgb_s} at `crop={box}`")
+    except Exception:
+      pass
+
+    # 3. Embedded PDF tables via PyMuPDF find_tables
+    try:
+      tabs = pg.find_tables()
+      tbl_list = list(getattr(tabs, "tables", []) or [])
+      if tbl_list:
+        lines.append(f"\n### Detected Vector Tables ({len(tbl_list)}):")
+        for ti, tbl in enumerate(tbl_list[:4], 1):
+          rows = tbl.extract() or []
+          lines.append(f"--- Table {ti} ({len(rows)} rows) ---")
+          for ri, row in enumerate(rows[:35], 1):
+            cells = [re.sub(r"\s+", " ", str(c or "")).strip()[:50] for c in row]
+            lines.append(f"R{ri}: " + " | ".join(cells))
+    except Exception:
+      pass
+
+    return "\n".join(lines)
+  finally:
+    doc.close()
+
+
+IFC_INSPECT_SCRIPT = r"""
+import json, sys
+
+path = sys.argv[1]
+clearance_m = float(sys.argv[2]) / 1000.0
+
+try:
+    import ifcopenshell
+    import ifcopenshell.geom
+except ImportError as exc:
+    print(json.dumps({"error": f"ifcopenshell unavailable: {exc}"}))
+    raise SystemExit(0)
+
+model = ifcopenshell.open(path)
+settings = ifcopenshell.geom.settings()
+settings.set(settings.USE_WORLD_COORDS, True)
+
+STRUCT = {
+    "IfcColumn", "IfcBeam", "IfcWall", "IfcWallStandardCase", "IfcSlab",
+    "IfcFooting", "IfcRoof", "IfcMember", "IfcPlate", "IfcStair",
+}
+MEP = {
+    "IfcPipeSegment", "IfcDuctSegment", "IfcCableCarrierSegment",
+    "IfcCableSegment", "IfcDistributionFlowElement", "IfcFlowSegment",
+    "IfcFlowTerminal", "IfcFlowController", "IfcEnergyConversionDevice",
+    "IfcFlowMovingDevice", "IfcFlowStorageDevice", "IfcDistributionElement",
+}
+
+boxes = []
+z_bands = {}
+counts = {}
+for elem in model.by_type("IfcProduct"):
+    cls = elem.is_a()
+    if cls in ("IfcSite", "IfcBuilding", "IfcBuildingStorey", "IfcSpace", "IfcOpeningElement", "IfcGrid"):
+        continue
+    counts[cls] = counts.get(cls, 0) + 1
+    if not getattr(elem, "Representation", None) or len(boxes) >= 800:
+        continue
+    try:
+        shape = ifcopenshell.geom.create_shape(settings, elem)
+        verts = shape.geometry.verts
+        if not verts or len(verts) < 9:
+            continue
+        xs, ys, zs = verts[0::3], verts[1::3], verts[2::3]
+        bb = (min(xs), min(ys), min(zs), max(xs), max(ys), max(zs))
+        nm = str(getattr(elem, "Name", None) or getattr(elem, "Tag", None) or elem.GlobalId)[:48]
+        grp = "struct" if cls in STRUCT else ("mep" if cls in MEP else cls)
+        boxes.append((cls, nm, grp, bb))
+        if cls not in z_bands:
+            z_bands[cls] = [bb[2], bb[5]]
+        else:
+            z_bands[cls][0] = min(z_bands[cls][0], bb[2])
+            z_bands[cls][1] = max(z_bands[cls][1], bb[5])
+    except Exception:
+        continue
+
+tol = 0.002 - clearance_m
+clashes = []
+for i in range(len(boxes)):
+    c1, n1, g1, b1 = boxes[i]
+    for j in range(i + 1, len(boxes)):
+        c2, n2, g2, b2 = boxes[j]
+        if c1 == c2:
+            if g1 != "mep":
+                continue
+            # Same-class MEP check: catch vertically stacked clearance violations
+            # (when clearance_m > 0) or deep 3D solid interpenetration (> 20 mm)
+            ox = min(b1[3], b2[3]) - max(b1[0], b2[0])
+            oy = min(b1[4], b2[4]) - max(b1[1], b2[1])
+            oz = min(b1[5], b2[5]) - max(b1[2], b2[2])
+            if ox > 0.02 and oy > 0.02 and oz > 0.02:
+                clashes.append({
+                    "a": f"{c1}({n1})",
+                    "b": f"{c2}({n2})",
+                    "overlap_m": [round(ox, 4), round(oy, 4), round(oz, 4)],
+                    "z_m": [round(max(b1[2], b2[2]), 3), round(min(b1[5], b2[5]), 3)],
+                })
+            elif clearance_m > 0 and ox > 0.05 and oy > 0.05 and -clearance_m < oz <= 0.02:
+                clashes.append({
+                    "a": f"{c1}({n1})",
+                    "b": f"{c2}({n2})",
+                    "overlap_m": [round(ox, 4), round(oy, 4), round(oz, 4)],
+                    "z_m": [round(min(b1[5], b2[5]), 3), round(max(b1[2], b2[2]), 3)],
+                })
+            if len(clashes) >= 40:
+                break
+            continue
+        if not ((g1 == "mep" and g2 == "struct") or (g2 == "mep" and g1 == "struct") or (g1 == "mep" and g2 == "mep")):
+            continue
+        ox = min(b1[3], b2[3]) - max(b1[0], b2[0])
+        if ox <= tol:
+            continue
+        oy = min(b1[4], b2[4]) - max(b1[1], b2[1])
+        if oy <= tol:
+            continue
+        oz = min(b1[5], b2[5]) - max(b1[2], b2[2])
+        if oz <= tol:
+            continue
+        clashes.append({
+            "a": f"{c1}({n1})",
+            "b": f"{c2}({n2})",
+            "overlap_m": [round(ox, 4), round(oy, 4), round(oz, 4)],
+            "z_m": [round(max(b1[2], b2[2]), 3), round(min(b1[5], b2[5]), 3)],
+        })
+        if len(clashes) >= 40:
+            break
+    if len(clashes) >= 40:
+        break
+
+print(json.dumps({
+    "schema": model.schema,
+    "counts": counts,
+    "geom_checked": len(boxes),
+    "z_bands_m": {k: [round(v[0], 3), round(v[1], 3)] for k, v in sorted(z_bands.items())},
+    "clash_count": len(clashes),
+    "clashes": clashes,
+}, ensure_ascii=False))
+"""
+
+
+async def inspect_ifc(
+    session: taskbridge.Session,
+    path: str,
+    clearance_mm: float = 0.0,
+) -> str:
+  """Runs universal 3D IFC entity, Z-elevation band, and solid/clearance clash inspection."""
+  full_path = _resolve(session, path)
+  b64 = base64.b64encode(IFC_INSPECT_SCRIPT.encode("utf-8")).decode("ascii")
+  payload = json.dumps({"path": full_path, "clearance_mm": float(clearance_mm or 0.0)})
+  wrapped = (
+      "import base64, json, sys\n"
+      "cfg = json.load(sys.stdin)\n"
+      "sys.argv = ['ifc_inspect', cfg['path'], str(cfg['clearance_mm'])]\n"
+      f"exec(base64.b64decode('{b64}').decode())\n"
+  )
+  wb64 = base64.b64encode(wrapped.encode("utf-8")).decode("ascii")
+  cmd = (
+      f"python3 -c 'import base64; exec(base64.b64decode(\"{wb64}\").decode())'"
+      f" <<'__PLE_IFC_EOF__'\n{payload}\n__PLE_IFC_EOF__"
+  )
+  res = await session.exec(cmd, timeout_sec=90)
+  if res.get("exit_code") != 0 or not res.get("output"):
+    return f"error: inspect_ifc failed ({res.get('exit_code')}): {res.get('output', '')[:500]}"
+  raw = res["output"].strip()
+  try:
+    data = json.loads(raw[raw.find("{") :])
+  except ValueError:
+    return f"error: unparseable inspect_ifc output: {raw[:500]}"
+  if data.get("error"):
+    return f"error: {data['error']}"
+  lines = [
+      f"IFC `{full_path}` | schema={data.get('schema')} | 3D shapes checked={data.get('geom_checked')} | clearance_margin={clearance_mm:.1f}mm",
+      f"Cross-Category Clashes / Clearance Violations: **{data.get('clash_count', 0)}**",
+      "\n### Entity Counts & Z-Elevation Bands (meters):",
+  ]
+  counts = data.get("counts") or {}
+  z_bands = data.get("z_bands_m") or {}
+  for cls in sorted(counts):
+    zb = z_bands.get(cls)
+    zstr = f" | Z=[{zb[0]:.3f}, {zb[1]:.3f}] m" if zb else ""
+    lines.append(f"  - `{cls}`: {counts[cls]}{zstr}")
+  clashes = data.get("clashes") or []
+  if clashes:
+    lines.append("\n### Colliding / Clearance-Violating Pairs (sample up to 25):")
+    for c in clashes[:25]:
+      lines.append(
+          f"  - `{c['a']}` x `{c['b']}` | overlap={c['overlap_m']} m | z={c['z_m']} m"
+      )
   return "\n".join(lines)
 

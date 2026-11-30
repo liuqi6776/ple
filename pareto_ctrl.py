@@ -57,10 +57,13 @@ LOW_EFFORT_TOOLS = frozenset({
     "inspect_docx",
     "inspect_dxf",
     "inspect_email",
+    "inspect_pdf_vectors",
+    "inspect_ifc",
     "search_documents",
     "mcp_find",
     "update_contract",
 })
+VISUAL_TOOLS = frozenset({"inspect_image", "inspect_pdf_pages"})
 
 
 def pricing_for(model_name: str) -> tuple[float, float, float]:
@@ -224,37 +227,53 @@ class ParetoTracker:
       return "high"
 
     # Worker role: reserve peak `max` effort for Turn 0 planning and confirmed
-    # `FIX` phases; use `high` whenever computing, coding, editing, inspecting
-    # visuals, or past early discovery—so models that rarely call
-    # `update_contract` are NEVER silently starved at low/medium effort!
+    # `FIX` phases; keep pure read I/O at `low` (crucial for Gemini 4 thinking-
+    # token cost control), use `medium` for repeated visual-only scans and early
+    # discovery, and allocate `high` to active coding/computation/synthesis so
+    # models that skip `update_contract` are never starved at low effort.
     if turn_index == 0:
       return high
     phase_up = (phase or "").upper()
-    if has_new_images:
-      return "high"
     is_pure_read_io = bool(last_tool_names) and all(
         t in LOW_EFFORT_TOOLS for t in last_tool_names
     )
-    is_active_eng = any(
-        t in ("bash", "write_file", "edit_file") for t in last_tool_names
+    is_visual_only = bool(last_tool_names) and all(
+        t in VISUAL_TOOLS for t in last_tool_names
     )
+    is_write_code = any(t in ("write_file", "edit_file") for t in last_tool_names)
+    is_active_eng = is_write_code or ("bash" in last_tool_names)
+
+    if has_new_images:
+      # First visual intake or visual+code synthesis gets `high`; repeated
+      # multi-sheet visual scanning uses `medium` to avoid thinking-token bloat.
+      if is_visual_only and (phase_up == "DISCOVERY" or turn_index >= 4):
+        return self.normalize_effort("medium", prefer_high=False)
+      return "high"
+
     if phase_up == "FIX":
       if is_pure_read_io:
-        return self.normalize_effort("medium", prefer_high=False)
+        return "low"
       return high
     if phase_up in ("DESIGN", "COMPUTE", "OPTIMIZE"):
       if is_pure_read_io:
+        return "low"
+      if is_visual_only:
         return self.normalize_effort("medium", prefer_high=False)
       return "high"
     if phase_up == "DISCOVERY":
       if is_pure_read_io:
         return "low"
-      if is_active_eng or turn_index >= 18:
+      if is_write_code:
         return "high"
+      if is_active_eng or turn_index >= 18:
+        # On models supporting `medium` (Gemini 4 / GPT-6 / Claude), keep routine
+        # discovery bash probes at `medium` until DESIGN/COMPUTE; on models
+        # without `medium` (DeepSeek), promote to `high` to prevent starvation.
+        return self.normalize_effort("medium", prefer_high=True)
       return self.normalize_effort("medium", prefer_high=False)
     if phase_up in ("DELIVER", "AUDIT"):
       if is_pure_read_io:
-        return self.normalize_effort("medium", prefer_high=False)
+        return "low"
       return self.normalize_effort("medium", prefer_high=True)
     return high
 

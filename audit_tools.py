@@ -60,6 +60,114 @@ SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".cache", "
 EXCEL_ERRORS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"}
 has_libreoffice = bool(shutil.which("libreoffice") or shutil.which("soffice"))
 
+STRUCT_CLASSES = {
+    "IfcColumn", "IfcBeam", "IfcWall", "IfcWallStandardCase", "IfcSlab",
+    "IfcFooting", "IfcRoof", "IfcMember", "IfcPlate", "IfcStair",
+}
+MEP_CLASSES = {
+    "IfcPipeSegment", "IfcDuctSegment", "IfcCableCarrierSegment",
+    "IfcCableSegment", "IfcDistributionFlowElement", "IfcFlowSegment",
+    "IfcFlowTerminal", "IfcFlowController", "IfcEnergyConversionDevice",
+    "IfcFlowMovingDevice", "IfcFlowStorageDevice", "IfcDistributionElement",
+}
+
+
+def _check_ifc_geometry(ifc_path):
+    # Universal 3D AABB geometry, Z-elevation band, and solid clash probe.
+    try:
+        import ifcopenshell
+        import ifcopenshell.geom
+    except ImportError:
+        return "ifcopenshell.geom unavailable", []
+    try:
+        model = ifcopenshell.open(ifc_path)
+    except Exception as exc:
+        return "", [f"IFCOPENSHELL PARSE ERROR in {ifc_path}: {exc}"]
+
+    settings = ifcopenshell.geom.settings()
+    settings.set(settings.USE_WORLD_COORDS, True)
+    boxes = []  # (ifc_class, name, system_group, (xmin,ymin,zmin,xmax,ymax,zmax))
+    z_bands = {}
+    counts = {}
+
+    for elem in model.by_type("IfcProduct"):
+        cls = elem.is_a()
+        if cls in ("IfcSite", "IfcBuilding", "IfcBuildingStorey", "IfcSpace", "IfcOpeningElement", "IfcGrid"):
+            continue
+        if not getattr(elem, "Representation", None):
+            continue
+        counts[cls] = counts.get(cls, 0) + 1
+        if len(boxes) >= 600:
+            continue
+        try:
+            shape = ifcopenshell.geom.create_shape(settings, elem)
+            verts = shape.geometry.verts
+            if not verts or len(verts) < 9:
+                continue
+            xs = verts[0::3]
+            ys = verts[1::3]
+            zs = verts[2::3]
+            bb = (min(xs), min(ys), min(zs), max(xs), max(ys), max(zs))
+            if (bb[3] - bb[0]) <= 0 and (bb[4] - bb[1]) <= 0 and (bb[5] - bb[2]) <= 0:
+                continue
+            nm = str(getattr(elem, "Name", None) or getattr(elem, "Tag", None) or elem.GlobalId)[:48]
+            grp = "struct" if cls in STRUCT_CLASSES else ("mep" if cls in MEP_CLASSES else cls)
+            boxes.append((cls, nm, grp, bb))
+            zb = z_bands.get(cls)
+            if zb is None:
+                z_bands[cls] = [bb[2], bb[5]]
+            else:
+                zb[0] = min(zb[0], bb[2])
+                zb[1] = max(zb[1], bb[5])
+        except Exception:
+            continue
+
+    # Detect cross-category solid overlaps (penetration > 5mm = 0.005m in all 3 axes)
+    tol = 0.005
+    clashes = []
+    n = len(boxes)
+    for i in range(n):
+        c1, n1, g1, b1 = boxes[i]
+        for j in range(i + 1, n):
+            c2, n2, g2, b2 = boxes[j]
+            # Only flag cross-class / MEP-vs-structure or distinct MEP-class clashes
+            # to avoid false positives on intentional same-system connected segments
+            if c1 == c2:
+                continue
+            if not ((g1 == "mep" and g2 == "struct") or (g2 == "mep" and g1 == "struct") or (g1 == "mep" and g2 == "mep")):
+                continue
+            ox = min(b1[3], b2[3]) - max(b1[0], b2[0])
+            if ox <= tol:
+                continue
+            oy = min(b1[4], b2[4]) - max(b1[1], b2[1])
+            if oy <= tol:
+                continue
+            oz = min(b1[5], b2[5]) - max(b1[2], b2[2])
+            if oz <= tol:
+                continue
+            clashes.append(
+                f"{c1}({n1}) x {c2}({n2}) overlap=({ox:.3f},{oy:.3f},{oz:.3f})m z=[{max(b1[2],b2[2]):.3f},{min(b1[5],b2[5]):.3f}]"
+            )
+            if len(clashes) >= 25:
+                break
+        if len(clashes) >= 25:
+            break
+
+    z_summary = ", ".join(
+        f"{k}({counts.get(k,0)}):Z[{v[0]:.2f}..{v[1]:.2f}]"
+        for k, v in sorted(z_bands.items())[:10]
+    )
+    note = f"schema={model.schema}, geom_checked={len(boxes)}, clashes={len(clashes)}" + (f" | {z_summary}" if z_summary else "")
+    errs = []
+    if len(boxes) == 0 and sum(counts.values()) > 0:
+        errs.append(f"IFC GEOMETRY EXTRACTION EMPTY in {ifc_path} (0 valid 3D shapes from {sum(counts.values())} products)")
+    if clashes:
+        errs.append(
+            f"3D IFC HARD CLASHES DETECTED in {ifc_path} ({len(clashes)}+ colliding pairs — verify clearances/elevations!): "
+            + "; ".join(clashes[:8])
+        )
+    return note, errs
+
 changed = []
 seen_real = set()
 for _, root in roots:
@@ -169,7 +277,53 @@ for item in changed[:80]:
     elif ext == ".py":
         try:
             py_compile.compile(p, doraise=True)
-            details.append(f"PY `{p}` ({sz}B): syntax OK")
+            extra_py = ""
+            try:
+                src_txt = open(p, "r", encoding="utf-8", errors="replace").read(200_000)
+                if "ifcopenshell" in src_txt:
+                    extra_py = " (references ifcopenshell)"
+                    # Check if a generated .ifc exists nearby or test safe CLI --output into /tmp
+                    import glob, subprocess, tempfile
+                    cand_ifcs = sorted(
+                        glob.glob(os.path.join(os.path.dirname(p), "*.ifc"))
+                        + glob.glob("/tmp/ple_work/*.ifc"),
+                        key=lambda fp: os.path.getmtime(fp),
+                        reverse=True,
+                    )
+                    tmp_ifc = None
+                    if not cand_ifcs:
+                        try:
+                            hlp = subprocess.run(
+                                [sys.executable, p, "--help"],
+                                capture_output=True, text=True, timeout=8,
+                            )
+                            htxt = (hlp.stdout or "") + (hlp.stderr or "")
+                            if "--output" in htxt or "-o " in htxt:
+                                tdir = tempfile.mkdtemp(prefix="ple_audit_ifc_")
+                                tmp_ifc = os.path.join(tdir, "audit_check.ifc")
+                                flag = "--output" if "--output" in htxt else "-o"
+                                r = subprocess.run(
+                                    [sys.executable, p, flag, tmp_ifc],
+                                    capture_output=True, text=True, timeout=45,
+                                    cwd=os.path.dirname(p) or None,
+                                )
+                                if r.returncode == 0 and os.path.isfile(tmp_ifc) and os.path.getsize(tmp_ifc) > 0:
+                                    cand_ifcs = [tmp_ifc]
+                                elif r.returncode != 0:
+                                    issues.append(
+                                        f"IFC GENERATOR SCRIPT FAILED ({p}): rc={r.returncode} {(r.stderr or r.stdout)[-240:]}"
+                                    )
+                        except Exception:
+                            pass
+                    if cand_ifcs:
+                        ifc_note, ifc_errs = _check_ifc_geometry(cand_ifcs[0])
+                        extra_py += f" | {ifc_note}"
+                        issues.extend(ifc_errs)
+                    if tmp_ifc and os.path.isdir(os.path.dirname(tmp_ifc)):
+                        shutil.rmtree(os.path.dirname(tmp_ifc), ignore_errors=True)
+            except Exception:
+                pass
+            details.append(f"PY `{p}` ({sz}B): syntax OK{extra_py}")
         except Exception as exc:
             issues.append(f"PYTHON SYNTAX ERROR in {p}: {exc}")
 
@@ -210,15 +364,9 @@ for item in changed[:80]:
             if b"ISO-10303-21;" not in head or b"END-ISO-10303-21;" not in tail:
                 issues.append(f"TRUNCATED/INVALID IFC HEADER OR FOOTER in {p}")
             else:
-                extra = ""
-                try:
-                    import ifcopenshell
-                    m = ifcopenshell.open(p)
-                    extra = f", schema={m.schema}, entities={len(list(m))}"
-                except ImportError:
-                    pass
-                except Exception as exc:
-                    issues.append(f"IFCOPENSHELL PARSE ERROR in {p}: {exc}")
+                ifc_note, ifc_errs = _check_ifc_geometry(p)
+                issues.extend(ifc_errs)
+                extra = f", {ifc_note}" if ifc_note else ""
                 details.append(f"IFC `{p}` ({sz}B): header/footer OK{extra}")
         except Exception as exc:
             issues.append(f"IFC READ ERROR {p}: {exc}")
@@ -330,3 +478,74 @@ async def run_deterministic_audit(
     lines.append("- **Integrity Status**: ALL DETERMINISTIC CHECKS PASSED")
 
   return len(issues) == 0, changed, "\n".join(lines)
+
+
+async def snapshot_deliverables(
+    session: taskbridge.Session,
+    changed_files: list[dict[str, Any]],
+) -> bool:
+  """Snapshots clean deliverables into `/tmp/ple_snapshots/best` (Checkpoint Ratchet)."""
+  paths = [item["path"] for item in changed_files if item.get("path")][:80]
+  if not paths:
+    return False
+  script = r"""
+import json, os, shutil, sys
+paths = json.load(sys.stdin)
+snap_dir = "/tmp/ple_snapshots/best"
+if os.path.isdir(snap_dir):
+    shutil.rmtree(snap_dir, ignore_errors=True)
+os.makedirs(snap_dir, exist_ok=True)
+manifest = []
+total_bytes = 0
+for idx, p in enumerate(paths):
+    if not os.path.isfile(p):
+        continue
+    sz = os.path.getsize(p)
+    if total_bytes + sz > 250 * 1024 * 1024:
+        continue
+    dst = os.path.join(snap_dir, f"f_{idx}")
+    shutil.copy2(p, dst)
+    manifest.append({"src": p, "dst": dst, "size": sz})
+    total_bytes += sz
+with open("/tmp/ple_snapshots/best_manifest.json", "w", encoding="utf-8") as mf:
+    json.dump(manifest, mf)
+print(json.dumps({"saved": len(manifest), "bytes": total_bytes}))
+"""
+  b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+  payload = json.dumps(paths)
+  cmd = (
+      f"python3 -c 'import base64; exec(base64.b64decode(\"{b64}\").decode())'"
+      f" <<'__PLE_SNAP_EOF__'\n{payload}\n__PLE_SNAP_EOF__"
+  )
+  try:
+    res = await session.exec(cmd, timeout_sec=30)
+    return res.get("exit_code") == 0
+  except Exception:
+    return False
+
+
+async def restore_deliverables(session: taskbridge.Session) -> int:
+  """Restores the last clean Checkpoint Ratchet snapshot if deliverables regressed."""
+  script = r"""
+import json, os, shutil
+mpath = "/tmp/ple_snapshots/best_manifest.json"
+if not os.path.isfile(mpath):
+    print("0")
+    raise SystemExit(0)
+manifest = json.load(open(mpath, "r", encoding="utf-8"))
+restored = 0
+for item in manifest:
+    src, dst = item["src"], item["dst"]
+    if os.path.isfile(dst):
+        os.makedirs(os.path.dirname(src) or "/", exist_ok=True)
+        shutil.copy2(dst, src)
+        restored += 1
+print(str(restored))
+"""
+  b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+  cmd = f"python3 -c 'import base64; exec(base64.b64decode(\"{b64}\").decode())'"
+  try:
+    res = await session.exec(cmd, timeout_sec=30)
+    return int((res.get("output") or "0").strip().splitlines()[-1])
+  except Exception:
+    return 0

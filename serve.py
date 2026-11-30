@@ -43,10 +43,25 @@ RESPONSES_ONLY = re.compile(
 )
 
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "160000"))
+LARGE_CONTEXT_MODELS = ("gemini-4", "gemini-3", "deepseek-")
 TOOL_RESULT_CHARS = 24_000
 OFFLOAD_CHARS = int(os.environ.get("OFFLOAD_CHARS", "14000"))
 DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
+MAX_PARALLEL_TOOLS = 6
+PARALLEL_SAFE_TOOLS = frozenset({
+    "read_file",
+    "inspect_pdf_pages",
+    "inspect_pdf_vectors",
+    "inspect_image",
+    "inspect_spreadsheet",
+    "inspect_docx",
+    "inspect_dxf",
+    "inspect_email",
+    "inspect_ifc",
+    "search_documents",
+    "mcp_find",
+})
 KEEP_RECENT_RESULTS = 10
 MAX_LIVE_IMAGES = 6
 FINISH_MARGIN_SEC = 180
@@ -177,10 +192,10 @@ CORE_TOOLS = [
 VISION_AND_OFFICE_TOOLS = [
     make_tool(
         "inspect_pdf_pages",
-        "Render up to 4 pages of a PDF (with optional normalized zoom crop"
-        " [x0,y0,x1,y1] in 0..1) as multimodal images AND extract page text."
-        " Essential for reading engineering drawings, schedules, callouts, and"
-        " revision clouds.",
+        "Render up to 4 pages of a PDF (with automatic [0..1] normalized"
+        " coordinate grid on full sheets, or zoomed crop [x0,y0,x1,y1]) as"
+        " multimodal images AND extract page text. Essential for reading"
+        " engineering drawings, schedules, callouts, and revision clouds.",
         ["path"],
         path={"type": "string"},
         pages={
@@ -197,17 +212,42 @@ VISION_AND_OFFICE_TOOLS = [
             "description": "Optional normalized [x0, y0, x1, y1] zoom box in [0,1].",
         },
         include_text={"type": "boolean", "description": "Include extracted text (default true)."},
+        grid={"type": "boolean", "description": "Overlay [0..1] coordinate grid (default true on full page, false when cropped)."},
+    ),
+    make_tool(
+        "inspect_pdf_vectors",
+        "Extract exact normalized [x0,y0,x1,y1] text block bounding boxes"
+        " (optionally regex-filtered), colored vector markup/redline regions,"
+        " and embedded vector tables from a PDF page—ideal for locating exact"
+        " crop boxes and schedules without blind trial-and-error cropping.",
+        ["path"],
+        path={"type": "string"},
+        page={"type": "integer", "description": "1-based page number (default 1)."},
+        query={"type": "string", "description": "Optional regex/keyword filter for text blocks."},
     ),
     make_tool(
         "inspect_image",
-        "Visually inspect a PNG/JPEG/TIFF/WEBP image (engineering drawing, rendered"
-        " deliverable preview, or 2D/3D matplotlib cross-section), optionally zoomed.",
+        "Visually inspect a PNG/JPEG/TIFF/WEBP image (with automatic [0..1]"
+        " normalized coordinate grid on full sheets), optionally zoomed.",
         ["path"],
         path={"type": "string"},
         crop={
             "type": "array",
             "items": {"type": "number"},
             "description": "Optional normalized [x0, y0, x1, y1] zoom box in [0,1].",
+        },
+        grid={"type": "boolean", "description": "Overlay [0..1] coordinate grid (default true on full image, false when cropped)."},
+    ),
+    make_tool(
+        "inspect_ifc",
+        "Run deterministic 3D BIM/IFC geometry inspection: entity counts,"
+        " per-class Z-elevation bands (meters), and cross-category 3D"
+        " bounding-box solid clashes or clearance violations.",
+        ["path"],
+        path={"type": "string"},
+        clearance_mm={
+            "type": "number",
+            "description": "Optional extra clearance margin in mm (default 0.0 for hard solid clash check).",
         },
     ),
     make_tool(
@@ -690,6 +730,9 @@ class RoleRunner:
     self.pending_images: list[dict[str, str]] = []
     self.has_new_images = False
     self.length_backoff = 0
+    self.visual_call_count = 0
+    self._visual_nudged = False
+    self._last_compact_tokens = 0
 
   def start(self, system_prompt: str, user_prompt: str) -> None:
     self.messages = [
@@ -802,19 +845,59 @@ class RoleRunner:
       nudges, head, self.length_backoff = 0, "", 0
       self.last_tool_names = []
       self.pending_images = []
-      for call, args in zip(reply.calls.values(), arguments):
+      call_pairs = list(zip(reply.calls.values(), arguments))
+
+      # Execute contiguous PARALLEL_SAFE_TOOLS batches concurrently (up to 6 at
+      # once under PLE's 8-request limit) while preserving exact call order and
+      # running mutating tools sequentially.
+      sem = asyncio.Semaphore(MAX_PARALLEL_TOOLS)
+
+      async def _exec_one(
+          call: dict[str, Any], args: dict[str, Any] | str
+      ) -> tuple[dict[str, Any], str, list[dict[str, str]]]:
+        if not isinstance(args, dict):
+          res_txt = args
+          if reply.finish == "length":
+            res_txt += (
+                f" Your reply hit the {self.max_output}-token output limit;"
+                " write large files in parts."
+            )
+          return call, res_txt, []
+        async with sem:
+          res_txt, imgs = await self._run_tool_with_images(call["name"], args)
+        return call, res_txt, imgs
+
+      idx = 0
+      executed: list[tuple[dict[str, Any], str, list[dict[str, str]]]] = []
+      while idx < len(call_pairs):
+        c0, a0 = call_pairs[idx]
+        if isinstance(a0, dict) and c0["name"] in PARALLEL_SAFE_TOOLS:
+          end = idx + 1
+          while (
+              end < len(call_pairs)
+              and isinstance(call_pairs[end][1], dict)
+              and call_pairs[end][0]["name"] in PARALLEL_SAFE_TOOLS
+          ):
+            end += 1
+          batch = call_pairs[idx:end]
+          if len(batch) > 1:
+            executed.extend(
+                await asyncio.gather(*(_exec_one(c, a) for c, a in batch))
+            )
+          else:
+            executed.append(await _exec_one(c0, a0))
+          idx = end
+        else:
+          executed.append(await _exec_one(c0, a0))
+          idx += 1
+
+      for call, result, imgs in executed:
         self.last_tool_names.append(call["name"])
         self.tool_call_count += 1
-        result = (
-            await self.run_tool(call["name"], args)
-            if isinstance(args, dict)
-            else args
-        )
-        if reply.finish == "length" and isinstance(args, str):
-          result += (
-              f" Your reply hit the {self.max_output}-token output limit; write"
-              " large files in parts."
-          )
+        if call["name"] in ("inspect_image", "inspect_pdf_pages"):
+          self.visual_call_count += 1
+        if imgs:
+          self.pending_images.extend(imgs)
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
@@ -845,30 +928,52 @@ class RoleRunner:
 
       # Periodically append lightweight remaining-time and milestone reminders
       left = self.session.time_left()
-      if self.messages[-1]["role"] == "tool":
-        reminders = []
-        if left is not None:
-          mins = max(0, int((left - reserve) // 60))
-          if mins <= 30 or stage_turns % 5 == 0:
-            reminders.append(f"{mins} minutes left in this stage")
-        if self.role == "worker" and max_turns >= 80:
-          if stage_turns == 35:
-            reminders.append(
-                "Milestone (turn 35): lock your design/computation and build a complete compliant v1 deliverable early at its exact target path"
-            )
-          elif stage_turns == 75:
-            reminders.append(
-                "Milestone (turn 75): ensure all required deliverable files are written on disk, reconciled across files, and programmatically verified for G=1"
-            )
-          elif stage_turns == max_turns - 15:
-            reminders.append(
-                "CRITICAL: only 15 turns left in this stage — write and verify every required deliverable file at its exact target path IMMEDIATELY"
-            )
-        if reminders:
-          self.messages[-1]["content"] += "\n[" + " | ".join(reminders) + "]"
+      reminders = []
+      if left is not None:
+        mins = max(0, int((left - reserve) // 60))
+        if mins <= 30 or stage_turns % 5 == 0:
+          reminders.append(f"{mins} minutes left in this stage")
+      if self.role == "worker" and max_turns >= 80:
+        if stage_turns == 35:
+          reminders.append(
+              "Milestone (turn 35): lock your design/computation and build a complete compliant v1 deliverable early at its exact target path"
+          )
+        elif stage_turns == 75:
+          reminders.append(
+              "Milestone (turn 75): ensure all required deliverable files are written on disk, reconciled across files, and programmatically verified for G=1"
+          )
+        elif stage_turns == max_turns - 15:
+          reminders.append(
+              "CRITICAL: only 15 turns left in this stage — write and verify every required deliverable file at its exact target path IMMEDIATELY"
+          )
+      if (
+          self.role == "worker"
+          and self.visual_call_count >= 24
+          and not self._visual_nudged
+      ):
+        self._visual_nudged = True
+        reminders.append(
+            "Efficiency tip: 24+ visual inspections used — switch to programmatic extraction (inspect_pdf_vectors, inspect_dxf, or Python scripts in /tmp/ple_work/) for bulk counting/measurement and reserve visual crops for targeted verification"
+        )
+      if reminders:
+        note_str = "\n[" + " | ".join(reminders) + "]"
+        if self.messages[-1]["role"] == "tool":
+          self.messages[-1]["content"] += note_str
+        elif (
+            self.messages[-1]["role"] == "user"
+            and isinstance(self.messages[-1].get("content"), list)
+            and self.messages[-1]["content"]
+            and isinstance(self.messages[-1]["content"][0], dict)
+            and self.messages[-1]["content"][0].get("type") == "text"
+        ):
+          self.messages[-1]["content"][0]["text"] += note_str
 
-      if self.prompt_tokens > self.compact_at():
+      if (
+          self.prompt_tokens > self.compact_at()
+          and self.prompt_tokens >= self._last_compact_tokens + 60_000
+      ):
         await self.compact()
+        self._last_compact_tokens = self.prompt_tokens
 
     return await self.finish("Maximum turn budget reached for this stage.", reserve=self.finish_margin)
 
@@ -1041,12 +1146,18 @@ class RoleRunner:
     )
 
   def compact_at(self) -> int:
+    base_threshold = COMPACT_AT_TOKENS
+    if (
+        base_threshold == 160000
+        and any(m in MODEL.lower() for m in LARGE_CONTEXT_MODELS)
+    ):
+      base_threshold = 240_000
     if not self.context_window:
-      return COMPACT_AT_TOKENS
+      return base_threshold
     room = min(self.output_ceiling, self.context_window // 2)
     return max(
         self.context_window // 4,
-        min(COMPACT_AT_TOKENS, self.context_window - room - CONTEXT_MARGIN),
+        min(base_threshold, self.context_window - room - CONTEXT_MARGIN),
     )
 
   def estimate_prompt_tokens(self) -> int:
@@ -1236,6 +1347,14 @@ class RoleRunner:
       return clip(text, OFFLOAD_CHARS)
 
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
+    txt, imgs = await self._run_tool_with_images(name, args)
+    if imgs:
+      self.pending_images.extend(imgs)
+    return txt
+
+  async def _run_tool_with_images(
+      self, name: str, args: dict[str, Any]
+  ) -> tuple[str, list[dict[str, str]]]:
     await self.session.log(f"[{self.role}] {name} {json.dumps(args)[:350]}")
     try:
       if name == "update_contract":
@@ -1246,7 +1365,7 @@ class RoleRunner:
         for k in ("deliverables", "hard_constraints", "objective", "revisions", "notes"):
           if k in args and args[k] is not None:
             c[k] = args[k]
-        return f"Contract updated (phase={self.shared.get('phase')})."
+        return f"Contract updated (phase={self.shared.get('phase')}).", []
 
       if name == "inspect_pdf_pages":
         text, imgs = await vision_tools.inspect_pdf_pages(
@@ -1256,18 +1375,35 @@ class RoleRunner:
             dpi=int(args.get("dpi", 150)),
             crop=args.get("crop"),
             include_text=bool(args.get("include_text", True)),
+            grid=args.get("grid"),
         )
-        self.pending_images.extend(imgs)
-        return clip(text)
+        return clip(text), imgs
+
+      if name == "inspect_pdf_vectors":
+        out = await vision_tools.inspect_pdf_vectors(
+            self.session,
+            path=str(args["path"]),
+            page=int(args.get("page", 1)),
+            query=args.get("query"),
+        )
+        return await self._maybe_offload("pdfvec", out), []
 
       if name == "inspect_image":
         text, imgs = await vision_tools.inspect_image(
             self.session,
             path=str(args["path"]),
             crop=args.get("crop"),
+            grid=args.get("grid"),
         )
-        self.pending_images.extend(imgs)
-        return clip(text)
+        return clip(text), imgs
+
+      if name == "inspect_ifc":
+        out = await vision_tools.inspect_ifc(
+            self.session,
+            path=str(args["path"]),
+            clearance_mm=float(args.get("clearance_mm", 0.0)),
+        )
+        return await self._maybe_offload("ifc", out), []
 
       if name == "inspect_spreadsheet":
         out = await vision_tools.inspect_spreadsheet(
@@ -1276,14 +1412,14 @@ class RoleRunner:
             sheet=args.get("sheet"),
             max_rows=int(args.get("max_rows", 80)),
         )
-        return await self._maybe_offload("xlsx", out)
+        return await self._maybe_offload("xlsx", out), []
 
       if name == "inspect_docx":
         out = await vision_tools.inspect_docx(
             self.session,
             path=str(args["path"]),
         )
-        return await self._maybe_offload("docx", out)
+        return await self._maybe_offload("docx", out), []
 
       if name == "inspect_dxf":
         out = await vision_tools.inspect_dxf(
@@ -1291,14 +1427,14 @@ class RoleRunner:
             path=str(args["path"]),
             layer=args.get("layer"),
         )
-        return await self._maybe_offload("dxf", out)
+        return await self._maybe_offload("dxf", out), []
 
       if name == "inspect_email":
         out = await vision_tools.inspect_email(
             self.session,
             path=str(args["path"]),
         )
-        return await self._maybe_offload("eml", out)
+        return await self._maybe_offload("eml", out), []
 
       if name == "search_documents":
         out = await vision_tools.search_documents(
@@ -1307,7 +1443,7 @@ class RoleRunner:
             root=args.get("root"),
             max_hits=int(args.get("max_hits", 35)),
         )
-        return await self._maybe_offload("search", out)
+        return await self._maybe_offload("search", out), []
 
       if name == "mcp_call":
         tname = str(args.get("tool", ""))
@@ -1315,7 +1451,7 @@ class RoleRunner:
         if isinstance(targs, str):
           targs = json.loads(targs)
         if tname not in self.mcp:
-          return f"error: no MCP tool named {tname!r}; use mcp_find"
+          return f"error: no MCP tool named {tname!r}; use mcp_find", []
         name, args = tname, targs
 
       if name in self.mcp:
@@ -1327,14 +1463,14 @@ class RoleRunner:
           return (
               f"error: verifier is strictly read-only and may not invoke"
               f" state-mutating MCP tool `{name}`. Use only read/list/get tools."
-          )
+          ), []
         if not self.read_only:
           self.shared.setdefault("mcp_calls", []).append(name)
         out = await server.call(t["name"], args)
-        return await self._maybe_offload("mcp", out)
+        return await self._maybe_offload("mcp", out), []
 
       if name == "mcp_find":
-        return self._find_mcp(str(args.get("query", "")))
+        return self._find_mcp(str(args.get("query", ""))), []
 
       if name == "bash":
         cap = int(self.session.limits.get("exec_timeout_sec") or 600)
@@ -1347,7 +1483,7 @@ class RoleRunner:
         )
         note = " (timed out)" if res.get("timed_out") else ""
         out = f"exit code {res['exit_code']}{note}\n{res['output'] or '(no output)'}"
-        return await self._maybe_offload("bash", out)
+        return await self._maybe_offload("bash", out), []
 
       if name == "read_file":
         full = self._resolve_path(str(args["path"]))
@@ -1355,32 +1491,33 @@ class RoleRunner:
         if b"\0" in data[:8192]:
           ext = posixpath.splitext(full)[1].lower()
           hint = {
-              ".pdf": "Use inspect_pdf_pages to inspect it visually + extract text.",
+              ".pdf": "Use inspect_pdf_pages / inspect_pdf_vectors to inspect it visually + extract vectors/text.",
               ".xlsx": "Use inspect_spreadsheet to inspect formulas & values.",
               ".xlsm": "Use inspect_spreadsheet to inspect formulas & values.",
               ".docx": "Use inspect_docx to extract paragraphs & tables.",
               ".dxf": "Use inspect_dxf to inspect CAD layers, blocks, dimensions & text.",
+              ".ifc": "Use inspect_ifc to inspect 3D BIM geometry, Z-elevation bands & clashes.",
               ".eml": "Use inspect_email to parse headers, attachments & body.",
               ".png": "Use inspect_image to inspect it visually.",
               ".jpg": "Use inspect_image to inspect it visually.",
               ".jpeg": "Use inspect_image to inspect it visually.",
           }.get(ext, "Inspect it via bash (python3, unzip -l, etc.).")
-          return f"{full} is a binary file ({len(data)} bytes). {hint}"
+          return f"{full} is a binary file ({len(data)} bytes). {hint}", []
         text = data.decode("utf-8", "replace") or "(empty file)"
-        return await self._maybe_offload("read", text)
+        return await self._maybe_offload("read", text), []
 
       if name == "write_file":
         if self.read_only:
-          return "error: verifier is read-only; do not write deliverables"
+          return "error: verifier is read-only; do not write deliverables", []
         full = self._resolve_path(str(args["path"]))
         size = await self.session.write_file(
             full, str(args["content"]), append=bool(args.get("append", False))
         )
-        return f"{full} now holds {size} bytes"
+        return f"{full} now holds {size} bytes", []
 
       if name == "edit_file":
         if self.read_only:
-          return "error: verifier is read-only; do not edit deliverables"
+          return "error: verifier is read-only; do not edit deliverables", []
         full = self._resolve_path(str(args["path"]))
         text = (await self.session.read_file(full)).decode("utf-8")
         old_text = str(args["old_text"])
@@ -1388,19 +1525,19 @@ class RoleRunner:
         replace_all = bool(args.get("replace_all", False))
         count = text.count(old_text) if old_text else 0
         if count == 0:
-          return f"error: old_text was not found in {full}"
+          return f"error: old_text was not found in {full}", []
         if count > 1 and not replace_all:
-          return f"error: old_text occurs {count} times in {full}; add context or set replace_all"
+          return f"error: old_text occurs {count} times in {full}; add context or set replace_all", []
         await self.session.write_file(
             full, text.replace(old_text, new_text, -1 if replace_all else 1)
         )
-        return f"replaced {count if replace_all else 1} occurrence(s) in {full}"
+        return f"replaced {count if replace_all else 1} occurrence(s) in {full}", []
 
-      return f"error: there is no tool named {name}"
+      return f"error: there is no tool named {name}", []
     except taskbridge.TaskError as exc:
-      return f"error: {exc}"
+      return f"error: {exc}", []
     except (AttributeError, KeyError, TypeError, ValueError, RuntimeError) as exc:
-      return f"error: {type(exc).__name__}: {exc}"
+      return f"error: {type(exc).__name__}: {exc}", []
 
   def _find_mcp(self, query: str) -> str:
     words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
@@ -1814,7 +1951,8 @@ class PLEApexHarness:
         or len(self.mcp_map) >= 3
     )
 
-    # Pre-Done Deterministic Integrity Gate + Independent Adversarial Verifier
+    # Pre-Done Deterministic Integrity Gate + Checkpoint Ratchet + Optional Verifier
+    has_clean_snapshot = False
     if is_nontrivial and (ENABLE_AUDIT_GATE or ENABLE_VERIFIER):
       for round_idx in range(max(1, MAX_VERIFY_ROUNDS)):
         audit_ok, changed_files, audit_md = True, [], ""
@@ -1832,6 +1970,9 @@ class PLEApexHarness:
                 + ("" if audit_ok else f" | {audit_md.splitlines()[-1][:300]}")
             )
             if audit_ok:
+              if changed_files:
+                if await audit_tools.snapshot_deliverables(self.session, changed_files):
+                  has_clean_snapshot = True
               break
             left = self.session.time_left()
             if left is not None and left < finish_margin + 120:
@@ -1841,9 +1982,10 @@ class PLEApexHarness:
                 "The automated deterministic deliverable integrity gate FAILED"
                 f" before final verification:\n\n{audit_md}\n\nFix EVERY failed"
                 " check immediately (make sure all required deliverables are"
-                " written at the exact requested paths, Excel formulas are"
-                " recalculated with zero errors, and ZIP/IFC/DOCX archives are"
-                " valid), then reply with your updated engineering summary."
+                " written at the exact requested paths, 3D IFC models have ZERO"
+                " hard clashes, Excel formulas are recalculated with zero errors,"
+                " and ZIP/IFC/DOCX archives are valid), then reply with your"
+                " updated engineering summary."
             )
             summary = (
                 await worker.run_until_answer(
@@ -1853,6 +1995,11 @@ class PLEApexHarness:
                     stage_phase="fix",
                 )
                 or summary
+            )
+          if not audit_ok and has_clean_snapshot:
+            restored = await audit_tools.restore_deliverables(self.session)
+            await self.session.log(
+                f"ratchet: restored {restored} clean deliverable file(s) after failed fix audit"
             )
 
         left = self.session.time_left()
@@ -1936,7 +2083,7 @@ class PLEApexHarness:
         )
         # Final quick deterministic integrity check after worker fixes
         if ENABLE_AUDIT_GATE:
-          post_ok, _, post_md = await audit_tools.run_deterministic_audit(
+          post_ok, post_changed, post_md = await audit_tools.run_deterministic_audit(
               self.session,
               baseline_ts,
               self.shared_state.get("mcp_calls", []),
@@ -1945,7 +2092,10 @@ class PLEApexHarness:
               f"post-fix audit round {round_idx + 1}: ok={post_ok}"
               + ("" if post_ok else f" | {post_md.splitlines()[-1][:300]}")
           )
-          if not post_ok and (self.session.time_left() or 9999) > finish_margin + 120:
+          if post_ok and post_changed:
+            if await audit_tools.snapshot_deliverables(self.session, post_changed):
+              has_clean_snapshot = True
+          elif not post_ok and (self.session.time_left() or 9999) > finish_margin + 120:
             worker.append_user(
                 "Post-fix deterministic deliverable check FAILED:\n\n"
                 f"{post_md}\n\nRepair immediately and reply with your clean final summary."
@@ -1955,6 +2105,21 @@ class PLEApexHarness:
                     reserve=finish_margin, update_final=True, max_turns=15
                 )
                 or summary
+            )
+            final_ok, _, _ = await audit_tools.run_deterministic_audit(
+                self.session,
+                baseline_ts,
+                self.shared_state.get("mcp_calls", []),
+            )
+            if not final_ok and has_clean_snapshot:
+              restored = await audit_tools.restore_deliverables(self.session)
+              await self.session.log(
+                  f"ratchet: restored {restored} clean deliverable file(s) after post-fix regression"
+              )
+          elif not post_ok and has_clean_snapshot:
+            restored = await audit_tools.restore_deliverables(self.session)
+            await self.session.log(
+                f"ratchet: restored {restored} clean deliverable file(s) before exit"
             )
 
     await self.session.log(self.tracker.summary_line())
