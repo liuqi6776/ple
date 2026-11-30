@@ -187,6 +187,17 @@ async def run_recon(
     lines.append(f"- **Task Container CLI Tools**: `{', '.join(cli_tools)}`")
   if mcp_summary:
     lines.append(f"- **MCP Servers**: {mcp_summary}")
+  tool_hints = []
+  if ".ifc" in ext_counts or "ifcopenshell" in py_pkgs:
+    tool_hints.append(
+        "Use `inspect_ifc(path, clearance_mm=...)` to audit 3D world-coord Z-elevation bands, solid clashes, and stacked-MEP clearances."
+    )
+  if ".pdf" in ext_counts:
+    tool_hints.append(
+        "Use `search_documents(query)` + `inspect_pdf_vectors(path, page)` to extract exact `[x0,y0,x1,y1]` text/table/redline boxes before cropping with `inspect_pdf_pages`."
+    )
+  if tool_hints:
+    lines.append("- **Recommended Specialized Tools**: " + " ".join(tool_hints))
   if eml_index:
     lines.append(
         f"- **Email Correspondence Index (`.eml`, {len(eml_index)} indexed — check latest dates/directives!)**:"

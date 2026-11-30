@@ -123,6 +123,7 @@ def _check_ifc_geometry(ifc_path):
             continue
 
     # Detect cross-category solid overlaps (penetration > 5mm = 0.005m in all 3 axes)
+    # and same-class MEP deep solid interpenetration (> 20mm in all 3 axes)
     tol = 0.005
     clashes = []
     n = len(boxes)
@@ -130,9 +131,18 @@ def _check_ifc_geometry(ifc_path):
         c1, n1, g1, b1 = boxes[i]
         for j in range(i + 1, n):
             c2, n2, g2, b2 = boxes[j]
-            # Only flag cross-class / MEP-vs-structure or distinct MEP-class clashes
-            # to avoid false positives on intentional same-system connected segments
             if c1 == c2:
+                if g1 != "mep":
+                    continue
+                ox = min(b1[3], b2[3]) - max(b1[0], b2[0])
+                oy = min(b1[4], b2[4]) - max(b1[1], b2[1])
+                oz = min(b1[5], b2[5]) - max(b1[2], b2[2])
+                if ox > 0.02 and oy > 0.02 and oz > 0.02:
+                    clashes.append(
+                        f"{c1}({n1}) x {c2}({n2}) same-class overlap=({ox:.3f},{oy:.3f},{oz:.3f})m z=[{max(b1[2],b2[2]):.3f},{min(b1[5],b2[5]):.3f}]"
+                    )
+                    if len(clashes) >= 25:
+                        break
                 continue
             if not ((g1 == "mep" and g2 == "struct") or (g2 == "mep" and g1 == "struct") or (g1 == "mep" and g2 == "mep")):
                 continue
@@ -157,8 +167,22 @@ def _check_ifc_geometry(ifc_path):
         f"{k}({counts.get(k,0)}):Z[{v[0]:.2f}..{v[1]:.2f}]"
         for k, v in sorted(z_bands.items())[:10]
     )
-    note = f"schema={model.schema}, geom_checked={len(boxes)}, clashes={len(clashes)}" + (f" | {z_summary}" if z_summary else "")
+    span_note = ""
     errs = []
+    if boxes:
+        g_xmin = min(b[3][0] for b in boxes)
+        g_ymin = min(b[3][1] for b in boxes)
+        g_zmin = min(b[3][2] for b in boxes)
+        g_xmax = max(b[3][3] for b in boxes)
+        g_ymax = max(b[3][4] for b in boxes)
+        g_zmax = max(b[3][5] for b in boxes)
+        max_span = max(g_xmax - g_xmin, g_ymax - g_ymin, g_zmax - g_zmin)
+        span_note = f", span=({g_xmax-g_xmin:.2f}x{g_ymax-g_ymin:.2f}x{g_zmax-g_zmin:.2f})m"
+        if max_span < 0.5 or max_span > 50000.0:
+            errs.append(
+                f"SUSPICIOUS 3D IFC WORLD SCALE in {ifc_path} (overall span {max_span:.4f} m — verify IFC length units mm vs m!)"
+            )
+    note = f"schema={model.schema}, geom_checked={len(boxes)}, clashes={len(clashes)}{span_note}" + (f" | {z_summary}" if z_summary else "")
     if len(boxes) == 0 and sum(counts.values()) > 0:
         errs.append(f"IFC GEOMETRY EXTRACTION EMPTY in {ifc_path} (0 valid 3D shapes from {sum(counts.values())} products)")
     if clashes:

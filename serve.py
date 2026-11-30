@@ -72,7 +72,7 @@ ENABLE_VISION = os.environ.get("ENABLE_VISION", "1") == "1"
 ENABLE_AUDIT_GATE = os.environ.get("ENABLE_AUDIT_GATE", "1") == "1"
 ENABLE_VERIFIER = os.environ.get("ENABLE_VERIFIER", "0") == "1"
 MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "1"))
-WORKER_MAX_TURNS = int(os.environ.get("WORKER_MAX_TURNS", "150"))
+WORKER_MAX_TURNS = int(os.environ.get("WORKER_MAX_TURNS", "180"))
 FIX_MAX_TURNS = int(os.environ.get("FIX_MAX_TURNS", "35"))
 
 CONTEXT_FULL = re.compile(
@@ -1466,7 +1466,8 @@ class RoleRunner:
           ), []
         if not self.read_only:
           self.shared.setdefault("mcp_calls", []).append(name)
-        out = await server.call(t["name"], args)
+        norm_args = normalize_mcp_args(t.get("inputSchema") or {}, args)
+        out = await server.call(t["name"], norm_args)
         return await self._maybe_offload("mcp", out), []
 
       if name == "mcp_find":
@@ -1756,10 +1757,116 @@ def build_readonly_mcp_args(schema: dict[str, Any]) -> dict[str, Any] | None:
   return fill_obj(props, req)
 
 
+def normalize_mcp_args(
+    schema: dict[str, Any], args: dict[str, Any]
+) -> dict[str, Any]:
+  """Auto-wraps or unwraps single-key `{"request": {...}}` MCP tool arguments."""
+  if not isinstance(schema, dict) or not isinstance(args, dict):
+    return args
+  props = schema.get("properties") or {}
+  if not isinstance(props, dict):
+    return args
+  prop_keys = list(props.keys())
+  if (
+      prop_keys == ["request"]
+      and isinstance(props.get("request"), dict)
+      and (
+          props["request"].get("type") == "object"
+          or "properties" in props["request"]
+      )
+      and "request" not in args
+  ):
+    return {"request": args}
+  if (
+      "request" not in props
+      and list(args.keys()) == ["request"]
+      and isinstance(args.get("request"), dict)
+  ):
+    return args["request"]
+  return args
+
+
 MCP_RECON_ALLOW = re.compile(
-    r"(?:^|_)(?:list_emails|list_pages|list_projects|list_files|list_events|list_calendars|list_work_packages|list_messages|list_channels)$",
+    r"(?:^|_)(?:list_emails|list_messages|list_threads|list_mailboxes|list_folders"
+    r"|list_channels|list_rooms|list_streams|list_pages|get_page_tree"
+    r"|list_projects|list_work_packages|list_issues|list_tasks|list_tickets"
+    r"|list_files|list_calendars|list_events|list_tables|list_databases)$",
     re.I,
 )
+MCP_RECON_SKIP_PREFIX = re.compile(
+    r"(?:^|__)(?:filesystem|word|excel|pdf|powerpoint|pptx|stirrup)(?:_|__|$)",
+    re.I,
+)
+MCP_RECON_PRIORITY = (
+    "mail",
+    "roundcube",
+    "email",
+    "chat",
+    "rocketchat",
+    "zulip",
+    "mattermost",
+    "slack",
+    "wiki",
+    "confluence",
+    "nextcloud",
+    "owncloud",
+    "drive",
+    "openproject",
+    "jira",
+    "gitlab",
+    "plane",
+    "calendar",
+    "mysql",
+    "postgres",
+    "sql",
+)
+
+
+def _mcp_app_group(full_name: str, raw_name: str) -> str:
+  parts = [p for p in re.split(r"[_-]+", raw_name or full_name) if p]
+  if len(parts) >= 2 and parts[1] in ("mcp", "v2", "v1", "js", "api"):
+    return f"{parts[0]}_{parts[1]}" if parts[1] == "js" else parts[0]
+  return parts[0] if parts else "general"
+
+
+def select_mcp_recon_candidates(
+    mcp_map: dict[str, tuple[Any, dict[str, Any]]],
+    max_total: int = 16,
+    max_per_group: int = 2,
+) -> list[tuple[str, Any, dict[str, Any], dict[str, Any]]]:
+  """Selects high-signal, non-redundant read-only MCP endpoints across all firm apps."""
+  scored: list[tuple[int, str, str, Any, dict[str, Any], dict[str, Any]]] = []
+  seen_raw: set[str] = set()
+  for full_name, (server, t) in sorted(mcp_map.items()):
+    raw = str(t.get("name") or "")
+    if not MCP_RECON_ALLOW.search(raw) or raw in seen_raw:
+      continue
+    if MCP_RECON_SKIP_PREFIX.search(full_name) or MCP_RECON_SKIP_PREFIX.search(raw):
+      continue
+    args = build_readonly_mcp_args(t.get("inputSchema") or {})
+    if args is None:
+      continue
+    seen_raw.add(raw)
+    low = raw.lower()
+    prio = len(MCP_RECON_PRIORITY)
+    for idx, kw in enumerate(MCP_RECON_PRIORITY):
+      if kw in low:
+        prio = idx
+        break
+    grp = _mcp_app_group(full_name, raw).lower()
+    scored.append((prio, grp, full_name, server, t, args))
+
+  scored.sort(key=lambda x: (x[0], x[2]))
+  chosen: list[tuple[str, Any, dict[str, Any], dict[str, Any]]] = []
+  per_group: dict[str, int] = {}
+  for _, grp, full_name, server, t, args in scored:
+    if per_group.get(grp, 0) >= max_per_group:
+      continue
+    per_group[grp] = per_group.get(grp, 0) + 1
+    chosen.append((full_name, server, t, args))
+    if len(chosen) >= max_total:
+      break
+  return chosen
 
 
 class PLEApexHarness:
@@ -1829,22 +1936,10 @@ class PLEApexHarness:
       )
 
   async def _recon_mcp(self) -> str:
-    """Zero-token Phase 0 read-only top-level index of connected MCP apps."""
+    """Zero-token Phase 0 read-only top-level index of connected MCP firm apps."""
     if len(self.mcp_map) < 3:
       return ""
-    candidates: list[tuple[str, MCPServer, dict[str, Any], dict[str, Any]]] = []
-    seen_tools: set[str] = set()
-    for full_name, (server, t) in sorted(self.mcp_map.items()):
-      raw = str(t.get("name") or "")
-      if not MCP_RECON_ALLOW.search(raw) or raw in seen_tools:
-        continue
-      args = build_readonly_mcp_args(t.get("inputSchema") or {})
-      if args is None:
-        continue
-      seen_tools.add(raw)
-      candidates.append((full_name, server, t, args))
-      if len(candidates) >= 8:
-        break
+    candidates = select_mcp_recon_candidates(self.mcp_map)
     if not candidates:
       return ""
 
@@ -1860,14 +1955,17 @@ class PLEApexHarness:
 
     results = await asyncio.gather(*(probe(c) for c in candidates))
     sections = []
+    indexed_names = []
     for full_name, out in results:
       if not out or out == "(no content)":
         continue
-      sections.append(f"### `{full_name}`\n```\n{clip(out, 1800)}\n```")
+      indexed_names.append(full_name.split("__", 1)[-1])
+      sections.append(f"### `{full_name}`\n```\n{clip(out, 2200)}\n```")
     if not sections:
       return ""
     await self.session.log(
-        f"phase 0 MCP recon: indexed {len(sections)}/{len(candidates)} read-only app endpoints"
+        f"phase 0 MCP recon: indexed {len(sections)}/{len(candidates)} firm app endpoints"
+        f" ({', '.join(indexed_names[:12])})"
     )
     return (
         "## Phase 0 MCP Application Index (Auto-Discovered Before Turn 1 — Inspect Full Contents Before Deciding!)\n"
