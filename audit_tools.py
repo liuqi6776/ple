@@ -122,8 +122,9 @@ def _check_ifc_geometry(ifc_path):
         except Exception:
             continue
 
-    # Detect cross-category solid overlaps (penetration > 5mm = 0.005m in all 3 axes)
-    # and same-class MEP deep solid interpenetration (> 20mm in all 3 axes)
+    # Detect cross-category solid overlaps (penetration > 5mm = 0.005m in all 3 axes).
+    # Skip same-class pairs here because same-service T-junctions/branches legitimately
+    # intersect their trunk; use inspect_ifc(clearance_mm=...) for stacked-tier clearances.
     tol = 0.005
     clashes = []
     n = len(boxes)
@@ -132,17 +133,6 @@ def _check_ifc_geometry(ifc_path):
         for j in range(i + 1, n):
             c2, n2, g2, b2 = boxes[j]
             if c1 == c2:
-                if g1 != "mep":
-                    continue
-                ox = min(b1[3], b2[3]) - max(b1[0], b2[0])
-                oy = min(b1[4], b2[4]) - max(b1[1], b2[1])
-                oz = min(b1[5], b2[5]) - max(b1[2], b2[2])
-                if ox > 0.02 and oy > 0.02 and oz > 0.02:
-                    clashes.append(
-                        f"{c1}({n1}) x {c2}({n2}) same-class overlap=({ox:.3f},{oy:.3f},{oz:.3f})m z=[{max(b1[2],b2[2]):.3f},{min(b1[5],b2[5]):.3f}]"
-                    )
-                    if len(clashes) >= 25:
-                        break
                 continue
             if not ((g1 == "mep" and g2 == "struct") or (g2 == "mep" and g1 == "struct") or (g1 == "mep" and g2 == "mep")):
                 continue
