@@ -1,5 +1,5 @@
 name: ple-apex
-model_api: google-cloud/gemini-4-hydrogen
+model_api: openai-compatible/deepseek-flash
 install: uv venv --python 3.12 /opt/harness/venv && uv pip install --python /opt/harness/venv/bin/python
   --default-index https://mirrors.aliyun.com/pypi/simple --extra-index-url https://pypi.org/simple
   -r {src}/requirements.txt
@@ -14,3 +14,4 @@ env:
   COMPACT_AT_TOKENS: '160000'
   OFFLOAD_CHARS: '14000'
   MAX_OUTPUT_TOKENS: '32000'
+model_base_url: https://api.deepseek.com/v1
