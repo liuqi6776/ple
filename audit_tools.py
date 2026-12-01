@@ -63,6 +63,9 @@ has_libreoffice = bool(shutil.which("libreoffice") or shutil.which("soffice"))
 STRUCT_CLASSES = {
     "IfcColumn", "IfcBeam", "IfcWall", "IfcWallStandardCase", "IfcSlab",
     "IfcFooting", "IfcRoof", "IfcMember", "IfcPlate", "IfcStair",
+    "IfcCovering", "IfcDoor", "IfcWindow", "IfcFurniture",
+    "IfcUnitaryEquipment", "IfcElectricDistributionBoard",
+    "IfcFireSuppressionTerminal", "IfcBuildingElementProxy",
 }
 MEP_CLASSES = {
     "IfcPipeSegment", "IfcDuctSegment", "IfcCableCarrierSegment",

@@ -1004,6 +1004,9 @@ settings.set(settings.USE_WORLD_COORDS, True)
 STRUCT = {
     "IfcColumn", "IfcBeam", "IfcWall", "IfcWallStandardCase", "IfcSlab",
     "IfcFooting", "IfcRoof", "IfcMember", "IfcPlate", "IfcStair",
+    "IfcCovering", "IfcDoor", "IfcWindow", "IfcFurniture",
+    "IfcUnitaryEquipment", "IfcElectricDistributionBoard",
+    "IfcFireSuppressionTerminal", "IfcBuildingElementProxy",
 }
 MEP = {
     "IfcPipeSegment", "IfcDuctSegment", "IfcCableCarrierSegment",
@@ -1015,11 +1018,16 @@ MEP = {
 boxes = []
 z_bands = {}
 counts = {}
+subtypes = {}
 for elem in model.by_type("IfcProduct"):
     cls = elem.is_a()
     if cls in ("IfcSite", "IfcBuilding", "IfcBuildingStorey", "IfcSpace", "IfcOpeningElement", "IfcGrid"):
         continue
     counts[cls] = counts.get(cls, 0) + 1
+    pt = str(getattr(elem, "PredefinedType", None) or "").strip()
+    if pt:
+        key_pt = f"{cls}[{pt}]"
+        subtypes[key_pt] = subtypes.get(key_pt, 0) + 1
     if not getattr(elem, "Representation", None) or len(boxes) >= 800:
         continue
     try:
@@ -1040,36 +1048,29 @@ for elem in model.by_type("IfcProduct"):
     except Exception:
         continue
 
-tol = 0.002 - clearance_m
+tol = 0.005 - clearance_m
 clashes = []
 for i in range(len(boxes)):
     c1, n1, g1, b1 = boxes[i]
     for j in range(i + 1, len(boxes)):
         c2, n2, g2, b2 = boxes[j]
         if c1 == c2:
-            if g1 != "mep":
-                continue
-            # Same-class MEP check: catch vertically stacked clearance violations
-            # (when clearance_m > 0) or deep 3D solid interpenetration (> 20 mm)
-            ox = min(b1[3], b2[3]) - max(b1[0], b2[0])
-            oy = min(b1[4], b2[4]) - max(b1[1], b2[1])
-            oz = min(b1[5], b2[5]) - max(b1[2], b2[2])
-            if ox > 0.02 and oy > 0.02 and oz > 0.02:
-                clashes.append({
-                    "a": f"{c1}({n1})",
-                    "b": f"{c2}({n2})",
-                    "overlap_m": [round(ox, 4), round(oy, 4), round(oz, 4)],
-                    "z_m": [round(max(b1[2], b2[2]), 3), round(min(b1[5], b2[5]), 3)],
-                })
-            elif clearance_m > 0 and ox > 0.05 and oy > 0.05 and -clearance_m < oz <= 0.02:
-                clashes.append({
-                    "a": f"{c1}({n1})",
-                    "b": f"{c2}({n2})",
-                    "overlap_m": [round(ox, 4), round(oy, 4), round(oz, 4)],
-                    "z_m": [round(min(b1[5], b2[5]), 3), round(max(b1[2], b2[2]), 3)],
-                })
-            if len(clashes) >= 40:
-                break
+            # Skip same-class hard-clash checks so valid same-service T-junctions
+            # are never falsely flagged; vertical clearance between stacked tiers
+            # is reported separately in tightest_mep_vert_gaps (and when clearance_m > 0).
+            if g1 == "mep" and clearance_m > 0:
+                ox = min(b1[3], b2[3]) - max(b1[0], b2[0])
+                oy = min(b1[4], b2[4]) - max(b1[1], b2[1])
+                oz = min(b1[5], b2[5]) - max(b1[2], b2[2])
+                if ox > 0.05 and oy > 0.05 and -clearance_m < oz <= 0.005:
+                    clashes.append({
+                        "a": f"{c1}({n1})",
+                        "b": f"{c2}({n2})",
+                        "overlap_m": [round(ox, 4), round(oy, 4), round(oz, 4)],
+                        "z_m": [round(min(b1[5], b2[5]), 3), round(max(b1[2], b2[2]), 3)],
+                    })
+                    if len(clashes) >= 40:
+                        break
             continue
         if not ((g1 == "mep" and g2 == "struct") or (g2 == "mep" and g1 == "struct") or (g1 == "mep" and g2 == "mep")):
             continue
@@ -1128,6 +1129,7 @@ clear_headroom_m = round(lowest_overhead_mep - floor_z, 3) if lowest_overhead_me
 print(json.dumps({
     "schema": model.schema,
     "counts": counts,
+    "subtypes": subtypes,
     "geom_checked": len(boxes),
     "z_bands_m": {k: [round(v[0], 3), round(v[1], 3)] for k, v in sorted(z_bands.items())},
     "floor_top_z_m": round(floor_z, 3),
@@ -1181,11 +1183,14 @@ async def inspect_ifc(
     )
   lines.append("\n### Entity Counts & Z-Elevation Bands (meters):")
   counts = data.get("counts") or {}
+  subtypes = data.get("subtypes") or {}
   z_bands = data.get("z_bands_m") or {}
   for cls in sorted(counts):
     zb = z_bands.get(cls)
     zstr = f" | Z=[{zb[0]:.3f}, {zb[1]:.3f}] m" if zb else ""
-    lines.append(f"  - `{cls}`: {counts[cls]}{zstr}")
+    pts = [f"{k.split('[',1)[1][:-1]}:{v}" for k, v in sorted(subtypes.items()) if k.startswith(cls + "[")]
+    ptstr = f" ({', '.join(pts)})" if pts else ""
+    lines.append(f"  - `{cls}`: {counts[cls]}{ptstr}{zstr}")
   clashes = data.get("clashes") or []
   if clashes:
     lines.append("\n### Colliding / Clearance-Violating Pairs (sample up to 25):")
