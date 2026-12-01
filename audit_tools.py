@@ -26,7 +26,7 @@ from typing import Any
 import taskbridge
 
 AUDIT_SCRIPT = r"""
-import json, os, py_compile, shutil, sys, zipfile
+import csv, io, json, os, py_compile, re, shutil, sys, tempfile, zipfile
 
 cfg = json.loads(sys.argv[1])
 fallback_ts = int(cfg.get("baseline_ts") or 0)
@@ -183,6 +183,169 @@ def _check_ifc_geometry(ifc_path):
         )
     return note, errs
 
+
+def _audit_xlsx(source, label):
+    # Universal Excel formula, cached-value, and compliance-register structural audit.
+    try:
+        import openpyxl
+    except ImportError:
+        return f"XLSX `{label}`: openpyxl unavailable", []
+    errs = []
+    try:
+        if isinstance(source, (bytes, bytearray)):
+            bio1 = io.BytesIO(source)
+            bio2 = io.BytesIO(source)
+            wb_f = openpyxl.load_workbook(bio1, data_only=False, read_only=True)
+            wb_v = openpyxl.load_workbook(bio2, data_only=True, read_only=True)
+        else:
+            wb_f = openpyxl.load_workbook(source, data_only=False, read_only=True)
+            wb_v = openpyxl.load_workbook(source, data_only=True, read_only=True)
+    except Exception as exc:
+        return "", [f"INVALID XLSX {label}: {exc}"]
+
+    formula_errs = []
+    formula_cnt = 0
+    uncached = 0
+    reg_notes = []
+    sheets = list(wb_f.sheetnames)
+    is_reg_file = "register" in os.path.basename(label).lower()
+
+    for sn in sheets:
+        ws_f = wb_f[sn]
+        ws_v = wb_v[sn]
+        headers = None
+        sn_low = sn.strip().lower()
+        check_reg = False
+        doc_col = clause_col = -1
+        reg_rows = 0
+        distinct_docs = set()
+        blank_doc = []
+        blank_clause = []
+        superseded_rows = []
+        over8_rows = []
+        over3_cl_rows = []
+
+        for r_i, (rf, rv) in enumerate(zip(ws_f.iter_rows(values_only=True), ws_v.iter_rows(values_only=True)), 1):
+            if r_i > 2000:
+                break
+            if r_i == 1:
+                headers = [str(x).strip().lower() if x is not None else "" for x in rv]
+                if (
+                    ("document" in headers and "clause" in headers)
+                    and not any(k in sn_low for k in ("instruction", "note", "reject", "exclud"))
+                ):
+                    check_reg = True
+                    doc_col = headers.index("document")
+                    clause_col = headers.index("clause")
+            for c_i, (vf, vv) in enumerate(zip(rf, rv), 1):
+                if isinstance(vv, str) and vv.strip() in EXCEL_ERRORS:
+                    formula_errs.append(f"{sn}!R{r_i}C{c_i}={vv.strip()}")
+                elif isinstance(vf, str) and vf.startswith("="):
+                    formula_cnt += 1
+                    if vv is None:
+                        uncached += 1
+            if check_reg and r_i > 1 and r_i <= 600:
+                non_empty = [str(x).strip() for x in rv if x is not None and str(x).strip() != ""]
+                if not non_empty:
+                    continue
+                reg_rows += 1
+                dval = str(rv[doc_col]).strip() if doc_col < len(rv) and rv[doc_col] is not None else ""
+                cval = str(rv[clause_col]).strip() if clause_col < len(rv) and rv[clause_col] is not None else ""
+                if not dval:
+                    blank_doc.append(r_i)
+                else:
+                    distinct_docs.add(dval)
+                    d_up = dval.upper()
+                    if "SUPERSEDED" in d_up or "CANCELLED" in d_up or "CANCELED" in d_up:
+                        superseded_rows.append(f"R{r_i}:{dval[:40]}")
+                if not cval:
+                    blank_clause.append(r_i)
+                else:
+                    cl_parts = [p for p in re.split(r"[,;&]+", cval) if p.strip()]
+                    if len(cl_parts) > 3:
+                        over3_cl_rows.append(r_i)
+                row_txt = " ".join(non_empty)
+                if len(re.findall(r"\d+(?:\.\d+)?", row_txt)) > 8:
+                    over8_rows.append(r_i)
+
+        if check_reg:
+            if blank_doc:
+                errs.append(f"BLANK DOCUMENT CELL(S) in register {label}::{sn}: rows {blank_doc[:10]}")
+            if blank_clause:
+                errs.append(f"BLANK CLAUSE CELL(S) in register {label}::{sn}: rows {blank_clause[:10]}")
+            if superseded_rows:
+                errs.append(f"SUPERSEDED/CANCELLED DOCUMENT CITED IN REGISTER {label}::{sn}: {', '.join(superseded_rows[:8])}")
+            rn = f"reg[{sn}]:rows={reg_rows},docs={len(distinct_docs)}"
+            if over8_rows:
+                rn += f",WARN_over8_nums={len(over8_rows)}(rows:{over8_rows[:8]})"
+            if over3_cl_rows:
+                rn += f",WARN_over3_clauses={len(over3_cl_rows)}(rows:{over3_cl_rows[:8]})"
+            if is_reg_file and reg_rows < 20:
+                rn += ",WARN_sparse_register"
+            reg_notes.append(rn)
+
+    wb_f.close()
+    wb_v.close()
+    if formula_errs:
+        errs.append(f"EXCEL FORMULA ERRORS in {label}: {', '.join(formula_errs[:12])}")
+    if uncached > 0 and has_libreoffice:
+        errs.append(f"EXCEL UNCACHED FORMULAS in {label}: {uncached} formula cell(s) have None cached values (recalculate via LibreOffice headless!)")
+    extra_r = (" | " + "; ".join(reg_notes)) if reg_notes else ""
+    note = f"{os.path.basename(label)}(sheets={len(sheets)},formulas={formula_cnt},errs={len(formula_errs)},unc={uncached}{extra_r})"
+    return note, errs
+
+
+def _audit_dxf(raw_bytes, label):
+    try:
+        import ezdxf
+    except ImportError:
+        return f"{os.path.basename(label)}(dxf_ezdxf_na)", []
+    try:
+        txt = raw_bytes.decode("utf-8", errors="replace")
+        doc = ezdxf.read(io.StringIO(txt))
+        msp = doc.modelspace()
+        ents = list(msp)
+        layers = sorted({e.dxf.layer for e in ents if hasattr(e, "dxf") and e.dxf.hasattr("layer")})
+        if not ents:
+            return "", [f"EMPTY DXF MODELSPACE (0 entities) in {label}"]
+        return f"{os.path.basename(label)}(dxf:{len(ents)}ents,{len(layers)}layers)", []
+    except Exception as exc:
+        return "", [f"INVALID DXF {label}: {exc}"]
+
+
+def _audit_pdf(raw_bytes, label):
+    if not raw_bytes[:8].startswith(b"%PDF-"):
+        return "", [f"INVALID PDF HEADER in {label}"]
+    try:
+        import pymupdf
+        doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
+        n_pg = len(doc)
+        if n_pg == 0:
+            doc.close()
+            return "", [f"EMPTY PDF (0 pages) in {label}"]
+        r0 = doc[0].rect
+        w_in, h_in = round(r0.width / 72.0, 2), round(r0.height / 72.0, 2)
+        doc.close()
+        return f"{os.path.basename(label)}(pdf:{n_pg}p,{w_in}x{h_in}in)", []
+    except ImportError:
+        return f"{os.path.basename(label)}(pdf:hdr_ok)", []
+    except Exception as exc:
+        return "", [f"CORRUPT PDF {label}: {exc}"]
+
+
+def _audit_md_json_blocks(raw_bytes, label):
+    txt = raw_bytes.decode("utf-8", errors="replace")
+    blocks = re.findall(r"```json\s*\n(.*?)```", txt, flags=re.S | re.I)
+    errs = []
+    for idx, blk in enumerate(blocks, 1):
+        try:
+            json.loads(blk)
+        except Exception as exc:
+            errs.append(f"INVALID FENCED JSON BLOCK #{idx} in {label}: {exc}")
+    words = len(txt.split())
+    jnote = f",json_blocks={len(blocks)}" if blocks else ""
+    return f"{os.path.basename(label)}(md:{words}w{jnote})", errs
+
 changed = []
 seen_real = set()
 for _, root in roots:
@@ -236,55 +399,77 @@ for item in changed[:80]:
                     for info in infos:
                         if info.is_dir():
                             continue
+                        low_fn = info.filename.lower()
+                        if "__macosx/" in low_fn or low_fn.endswith(".ds_store") or low_fn.endswith("thumbs.db"):
+                            issues.append(f"STRAY OS JUNK IN ZIP {p}::{info.filename}")
+                            continue
                         if info.file_size == 0:
                             issues.append(f"ZERO-BYTE ZIP MEMBER {p}::{info.filename}")
                             continue
                         mext = os.path.splitext(info.filename)[1].lower()
+                        mlabel = f"{p}::{info.filename}"
+                        raw_b = zf.read(info)
                         if mext == ".csv":
                             try:
-                                import csv, io
-                                raw_txt = zf.read(info).decode("utf-8-sig", errors="replace")
+                                raw_txt = raw_b.decode("utf-8-sig", errors="replace")
                                 rows = list(csv.reader(io.StringIO(raw_txt)))
                                 if len(rows) < 2:
-                                    issues.append(f"EMPTY/HEADER-ONLY CSV IN ZIP {p}::{info.filename} ({len(rows)} line(s))")
+                                    issues.append(f"EMPTY/HEADER-ONLY CSV IN ZIP {mlabel} ({len(rows)} line(s))")
                                 else:
                                     ncols = len(rows[0])
                                     bad_w = sum(1 for r in rows[1:] if r and len(r) != ncols)
                                     if bad_w:
-                                        issues.append(f"MALFORMED CSV ROW WIDTH IN ZIP {p}::{info.filename}: {bad_w} row(s) != {ncols} cols")
+                                        issues.append(f"MALFORMED CSV ROW WIDTH IN ZIP {mlabel}: {bad_w} row(s) != {ncols} cols")
                                     member_notes.append(f"{info.filename}({len(rows)-1}r×{ncols}c)")
                             except Exception as exc:
-                                issues.append(f"INVALID CSV IN ZIP {p}::{info.filename}: {exc}")
+                                issues.append(f"INVALID CSV IN ZIP {mlabel}: {exc}")
                         elif mext == ".pdf":
-                            if not zf.read(info)[:8].startswith(b"%PDF-"):
-                                issues.append(f"INVALID PDF IN ZIP {p}::{info.filename}")
+                            pnote, perrs = _audit_pdf(raw_b, mlabel)
+                            issues.extend(perrs)
+                            if pnote:
+                                member_notes.append(pnote)
                         elif mext in (".xlsx", ".xlsm"):
+                            xnote, xerrs = _audit_xlsx(raw_b, mlabel)
+                            issues.extend(xerrs)
+                            if xnote:
+                                member_notes.append(xnote)
+                        elif mext == ".dxf":
+                            dnote, derrs = _audit_dxf(raw_b, mlabel)
+                            issues.extend(derrs)
+                            if dnote:
+                                member_notes.append(dnote)
+                        elif mext == ".json":
                             try:
-                                import io, openpyxl
-                                bio = io.BytesIO(zf.read(info))
-                                wb_f = openpyxl.load_workbook(bio, data_only=False, read_only=True)
-                                bio.seek(0)
-                                wb_v = openpyxl.load_workbook(bio, data_only=True, read_only=True)
-                                zerrs, zunc = [], 0
-                                for sn in wb_f.sheetnames:
-                                    for r_i, (rf, rv) in enumerate(zip(wb_f[sn].iter_rows(values_only=True), wb_v[sn].iter_rows(values_only=True)), 1):
-                                        if r_i > 2000:
-                                            break
-                                        for c_i, (vf, vv) in enumerate(zip(rf, rv), 1):
-                                            if isinstance(vv, str) and vv.strip() in EXCEL_ERRORS:
-                                                zerrs.append(f"{sn}!R{r_i}C{c_i}={vv.strip()}")
-                                            elif isinstance(vf, str) and vf.startswith("=") and vv is None:
-                                                zunc += 1
-                                wb_f.close(); wb_v.close()
-                                if zerrs:
-                                    issues.append(f"EXCEL FORMULA ERRORS IN ZIP {p}::{info.filename}: {', '.join(zerrs[:10])}")
-                                if zunc > 0 and has_libreoffice:
-                                    issues.append(f"EXCEL UNCACHED FORMULAS IN ZIP {p}::{info.filename}: {zunc} cell(s)")
-                            except ImportError:
-                                pass
+                                json.loads(raw_b.decode("utf-8-sig", errors="replace"))
+                                member_notes.append(f"{info.filename}(json:ok)")
                             except Exception as exc:
-                                issues.append(f"INVALID XLSX IN ZIP {p}::{info.filename}: {exc}")
-                    extra_m = f" [{', '.join(member_notes[:10])}]" if member_notes else ""
+                                issues.append(f"INVALID JSON IN ZIP {mlabel}: {exc}")
+                        elif mext == ".md":
+                            mnote, merrs = _audit_md_json_blocks(raw_b, mlabel)
+                            issues.extend(merrs)
+                            if mnote:
+                                member_notes.append(mnote)
+                        elif mext == ".docx":
+                            try:
+                                with zipfile.ZipFile(io.BytesIO(raw_b), "r") as dzf:
+                                    if "word/document.xml" not in dzf.namelist():
+                                        issues.append(f"INVALID DOCX IN ZIP {mlabel} (missing word/document.xml)")
+                                    else:
+                                        member_notes.append(f"{info.filename}(docx:ok)")
+                            except Exception as exc:
+                                issues.append(f"INVALID DOCX IN ZIP {mlabel}: {exc}")
+                        elif mext == ".ifc":
+                            tdir = tempfile.mkdtemp(prefix="ple_audit_zip_ifc_")
+                            try:
+                                tifc = os.path.join(tdir, os.path.basename(info.filename))
+                                with open(tifc, "wb") as fh:
+                                    fh.write(raw_b)
+                                inote, ierrs = _check_ifc_geometry(tifc)
+                                issues.extend(ierrs)
+                                member_notes.append(f"{info.filename}({inote})")
+                            finally:
+                                shutil.rmtree(tdir, ignore_errors=True)
+                    extra_m = f" [{'; '.join(member_notes[:16])}]" if member_notes else ""
                     details.append(f"ZIP `{p}` ({sz}B): {len(names)} member(s): {', '.join(names[:20])}{extra_m}")
         except Exception as exc:
             issues.append(f"INVALID ZIP {p}: {exc}")
@@ -343,32 +528,10 @@ for item in changed[:80]:
             issues.append(f"PYTHON SYNTAX ERROR in {p}: {exc}")
 
     elif ext in (".xlsx", ".xlsm"):
-        try:
-            import openpyxl
-            wb_f = openpyxl.load_workbook(p, data_only=False, read_only=True)
-            wb_v = openpyxl.load_workbook(p, data_only=True, read_only=True)
-            errs = []
-            uncached = 0
-            for sname in wb_f.sheetnames:
-                for r_idx, (rf, rv) in enumerate(zip(wb_f[sname].iter_rows(values_only=True), wb_v[sname].iter_rows(values_only=True)), 1):
-                    if r_idx > 2000:
-                        break
-                    for c_idx, (vf, vv) in enumerate(zip(rf, rv), 1):
-                        if isinstance(vv, str) and vv.strip() in EXCEL_ERRORS:
-                            errs.append(f"{sname}!R{r_idx}C{c_idx}={vv.strip()}")
-                        elif isinstance(vf, str) and vf.startswith("=") and vv is None:
-                            uncached += 1
-            sheets = list(wb_f.sheetnames)
-            wb_f.close(); wb_v.close()
-            if errs:
-                issues.append(f"EXCEL FORMULA ERRORS in {p}: {', '.join(errs[:15])}")
-            if uncached > 0 and has_libreoffice:
-                issues.append(f"EXCEL UNCACHED FORMULAS in {p}: {uncached} formula cell(s) have None cached values (run LibreOffice headless to recalculate!)")
-            details.append(f"XLSX `{p}` ({sz}B): sheets={sheets}, errors={len(errs)}, uncached_formulas={uncached}")
-        except ImportError:
-            details.append(f"XLSX `{p}` ({sz}B): openpyxl unavailable in task container")
-        except Exception as exc:
-            issues.append(f"INVALID XLSX {p}: {exc}")
+        xnote, xerrs = _audit_xlsx(p, p)
+        issues.extend(xerrs)
+        if xnote:
+            details.append(f"XLSX `{p}` ({sz}B): {xnote}")
 
     elif ext == ".ifc":
         try:
@@ -389,13 +552,43 @@ for item in changed[:80]:
     elif ext == ".pdf":
         try:
             with open(p, "rb") as fh:
-                magic = fh.read(8)
-            if not magic.startswith(b"%PDF-"):
-                issues.append(f"INVALID PDF HEADER in {p}")
-            else:
-                details.append(f"PDF `{p}` ({sz}B): header OK")
+                raw_b = fh.read()
+            pnote, perrs = _audit_pdf(raw_b, p)
+            issues.extend(perrs)
+            if pnote:
+                details.append(f"PDF `{p}` ({sz}B): {pnote}")
         except Exception as exc:
             issues.append(f"PDF READ ERROR {p}: {exc}")
+
+    elif ext == ".dxf":
+        try:
+            with open(p, "rb") as fh:
+                raw_b = fh.read()
+            dnote, derrs = _audit_dxf(raw_b, p)
+            issues.extend(derrs)
+            if dnote:
+                details.append(f"DXF `{p}` ({sz}B): {dnote}")
+        except Exception as exc:
+            issues.append(f"DXF READ ERROR {p}: {exc}")
+
+    elif ext == ".json":
+        try:
+            with open(p, "r", encoding="utf-8-sig") as fh:
+                json.load(fh)
+            details.append(f"JSON `{p}` ({sz}B): syntax OK")
+        except Exception as exc:
+            issues.append(f"INVALID JSON {p}: {exc}")
+
+    elif ext == ".md":
+        try:
+            with open(p, "rb") as fh:
+                raw_b = fh.read()
+            mnote, merrs = _audit_md_json_blocks(raw_b, p)
+            issues.extend(merrs)
+            if mnote:
+                details.append(f"MD `{p}` ({sz}B): {mnote}")
+        except Exception as exc:
+            issues.append(f"MD READ ERROR {p}: {exc}")
 
     elif ext == ".docx":
         try:

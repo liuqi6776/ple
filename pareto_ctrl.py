@@ -206,12 +206,14 @@ class ParetoTracker:
       return self.normalize_effort(self.policy, prefer_high=(self.policy == "medium"))
 
     # Adaptive Pareto scheduling
-    if wrapping_up:
+    if wrapping_up and role != "verifier":
       return self.normalize_effort("medium", prefer_high=False)
     if role == "verifier":
       # Independent G=1 auditor uses peak reasoning on Turn 0 triage,
       # medium on pure file/MCP read lookups (saving ~50% cost on MCP worlds),
-      # and high on independent math/code/verdict synthesis.
+      # and high on independent math/code/verdict synthesis (including wrap-up).
+      if wrapping_up:
+        return "high"
       if turn_index == 0:
         return high
       if has_new_images:
@@ -259,7 +261,7 @@ class ParetoTracker:
     if phase_up in ("DELIVER", "AUDIT"):
       if is_pure_read_io:
         return "low"
-      return self.normalize_effort("medium", prefer_high=True)
+      return "high"
     return high
 
   def summary_line(self) -> str:

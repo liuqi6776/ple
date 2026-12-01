@@ -71,9 +71,10 @@ ENABLE_RECON = os.environ.get("ENABLE_RECON", "1") == "1"
 ENABLE_VISION = os.environ.get("ENABLE_VISION", "1") == "1"
 ENABLE_AUDIT_GATE = os.environ.get("ENABLE_AUDIT_GATE", "1") == "1"
 ENABLE_VERIFIER = os.environ.get("ENABLE_VERIFIER", "1") == "1"
-MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "1"))
+MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "2"))
+VERIFIER_MAX_TURNS = int(os.environ.get("VERIFIER_MAX_TURNS", "30"))
 WORKER_MAX_TURNS = int(os.environ.get("WORKER_MAX_TURNS", "180"))
-FIX_MAX_TURNS = int(os.environ.get("FIX_MAX_TURNS", "35"))
+FIX_MAX_TURNS = int(os.environ.get("FIX_MAX_TURNS", "40"))
 
 CONTEXT_FULL = re.compile(
     r"context.?(length|window|size|limit)|maximum context|too many"
@@ -946,6 +947,15 @@ class RoleRunner:
           reminders.append(
               "CRITICAL: only 15 turns left in this stage — write and verify every required deliverable file at its exact target path IMMEDIATELY"
           )
+      if self.role == "verifier" and max_turns >= 12:
+        if stage_turns == max_turns // 2:
+          reminders.append(
+              f"Audit midpoint (turn {stage_turns}/{max_turns}): ensure ALL 5 audit gates are covered — including compliance/constraint register coverage & row rules, citation/licensing rules, cross-file numeric reconciliation, CAD/PDF integrity, and core physics/math re-computation"
+          )
+        elif stage_turns == max_turns - 5:
+          reminders.append(
+              "Audit wrap-up (5 tool turns left): finish remaining high-risk checks now and emit your concrete VERDICT: PASS or VERDICT: FIX_REQUIRED with numbered [CRITICAL G=0] / [OPTIMIZATION O'] items"
+          )
       if (
           self.role == "worker"
           and self.visual_call_count >= 48
@@ -978,13 +988,26 @@ class RoleRunner:
     return await self.finish("Maximum turn budget reached for this stage.", reserve=self.finish_margin)
 
   async def finish(self, why: str, reserve: float) -> str:
+    if self.role == "verifier":
+      prompt_text = (
+          f"{why} Stop calling tools now and immediately emit your structured"
+          " audit verdict strictly in the required format: either `VERDICT: PASS`"
+          " (ONLY if every critical gate passed with zero confirmed defects) or"
+          " `VERDICT: FIX_REQUIRED` followed by a numbered list of every confirmed"
+          " `[CRITICAL G=0]` defect and material `[OPTIMIZATION O']` opportunity"
+          " (naming exact file, sheet/row, clause, and discrepancy)."
+      )
+      finish_phase = "verify"
+    else:
+      prompt_text = (
+          f"{why} Stop calling tools now and reply with your final summary:"
+          " every delivered file path, MCP actions taken, key engineering"
+          " numbers with units, and verification status."
+      )
+      finish_phase = "wrapup"
     self.messages.append({
         "role": "user",
-        "content": (
-            f"{why} Stop calling tools now and reply with your final summary:"
-            " every delivered file path, MCP actions taken, key engineering"
-            " numbers with units, and verification status."
-        ),
+        "content": prompt_text,
     })
     left = self.session.time_left()
     call_reserve = (
@@ -992,7 +1015,7 @@ class RoleRunner:
     )
     effort = self.tracker.choose_effort(
         role=self.role,
-        phase="wrapup",
+        phase=finish_phase,
         turn_index=self.turn_index,
         last_tool_names=[],
         wrapping_up=True,
@@ -1003,11 +1026,13 @@ class RoleRunner:
           reserve=call_reserve,
           head="",
           effort=effort,
-          phase="wrapup",
+          phase=finish_phase,
       )
       text = visible(reply.text)
     except (CutOff, openai.OpenAIError, OutOfTime):
       text = ""
+    if self.role == "verifier":
+      return text
     return text or self.session.final_message
 
   async def complete(
@@ -2061,6 +2086,7 @@ class PLEApexHarness:
 
     # Pre-Done Deterministic Integrity Gate + Checkpoint Ratchet + Optional Verifier
     has_clean_snapshot = False
+    prior_verdict = ""
     if is_nontrivial and (ENABLE_AUDIT_GATE or ENABLE_VERIFIER):
       for round_idx in range(max(1, MAX_VERIFY_ROUNDS)):
         audit_ok, changed_files, audit_md = True, [], ""
@@ -2133,25 +2159,42 @@ class PLEApexHarness:
         contract_str = json.dumps(
             self.shared_state.get("contract") or {}, indent=2, ensure_ascii=False
         )
+        prior_block = ""
+        if round_idx > 0 and prior_verdict:
+          prior_block = (
+              f"\n\n## Prior Verification Round {round_idx} Findings (Now Fixed by Engineer)\n"
+              "Verify FIRST that every confirmed defect below was actually resolved across"
+              " ALL deliverables without breaking cross-file consistency, AND audit any"
+              " remaining high-risk gates not completed in the previous round:\n"
+              f"{clip(prior_verdict, 6000)}"
+          )
         ver_prompt = (
             f"## Original Task Prompt\n{self.session.instruction}\n\n"
             f"{recon_md}\n\n"
             f"{audit_md}\n\n"
             f"## Engineer's Recorded Contract\n```json\n{contract_str}\n```\n\n"
             f"## Engineer's Final Summary\n{summary}"
+            f"{prior_block}"
         )
         verifier.start(ver_sys, ver_prompt)
+        ver_share = 0.45 if round_idx == 0 else 0.35
         ver_reserve = (
             finish_margin
             if left is None
-            else max(finish_margin, left * 0.50 if left > 900 else finish_margin)
+            else max(finish_margin, left * ver_share if left > 900 else finish_margin)
+        )
+        ver_turns = (
+            VERIFIER_MAX_TURNS
+            if round_idx == 0
+            else max(18, VERIFIER_MAX_TURNS - 6)
         )
         verdict = await verifier.run_until_answer(
-            reserve=ver_reserve, update_final=False, max_turns=16
+            reserve=ver_reserve, update_final=False, max_turns=ver_turns
         )
-        await self.session.log(f"verifier round {round_idx + 1}: {verdict[:1200]}")
+        await self.session.log(f"verifier round {round_idx + 1}: {verdict[:2500]}")
 
         verdict_clean = verdict.strip()
+        prior_verdict = verdict_clean
         upper_v = verdict_clean.upper()
         has_major = ("[CRITICAL" in upper_v) or ("[OPTIMIZATION" in upper_v)
         passed = (
