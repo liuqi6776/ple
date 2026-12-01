@@ -21,9 +21,34 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from typing import Any
 
 import taskbridge
+
+_WRITE_PATH_RE = re.compile(
+    r"(?:write|save|deliver|place|put|store|package|export|output)[^.\n]{0,80}?"
+    r"((?:/filesystem|/app)/[A-Za-z0-9_.\-/]+\.(?:zip|docx|xlsx|xlsm|pdf|ifc|dxf|json|csv|md|py|txt))",
+    re.I,
+)
+_INPUT_PATH_HINTS = ("/project/", "/library/", "/standards/", "/templates/", "template", "/archive/", "/superseded/")
+
+
+def extract_expected_deliverables(instruction: str) -> list[str]:
+  """Extracts explicit absolute deliverable file paths requested in a task prompt."""
+  if not instruction:
+    return []
+  found: list[str] = []
+  seen: set[str] = set()
+  for m in _WRITE_PATH_RE.finditer(instruction):
+    path = m.group(1).rstrip(".,;:)`'\"")
+    low = path.lower()
+    if any(h in low for h in _INPUT_PATH_HINTS):
+      continue
+    if path not in seen:
+      seen.add(path)
+      found.append(path)
+  return found[:10]
 
 AUDIT_SCRIPT = r"""
 import csv, io, json, os, py_compile, re, shutil, sys, tempfile, zipfile
@@ -31,6 +56,7 @@ import csv, io, json, os, py_compile, re, shutil, sys, tempfile, zipfile
 cfg = json.loads(sys.argv[1])
 fallback_ts = int(cfg.get("baseline_ts") or 0)
 candidate_roots = cfg.get("roots") or []
+expected_paths = cfg.get("expected_paths") or []
 
 baseline = {}
 baseline_ts = fallback_ts
@@ -376,6 +402,12 @@ for _, root in roots:
 issues = []
 details = []
 
+for ep in expected_paths:
+    if not os.path.isfile(ep):
+        issues.append(f"MISSING REQUIRED DELIVERABLE PATH: {ep} (explicitly requested by prompt — create/package this exact file!)")
+    elif os.path.getsize(ep) == 0:
+        issues.append(f"ZERO-BYTE REQUIRED DELIVERABLE PATH: {ep}")
+
 for item in changed[:80]:
     p = item["path"]
     sz = item["size"]
@@ -624,7 +656,12 @@ async def run_deterministic_audit(
     if r and r not in roots:
       roots.append(r)
 
-  payload = json.dumps({"baseline_ts": baseline_ts, "roots": roots})
+  expected_paths = extract_expected_deliverables(getattr(session, "instruction", "") or "")
+  payload = json.dumps({
+      "baseline_ts": baseline_ts,
+      "roots": roots,
+      "expected_paths": expected_paths,
+  })
   wrapped = (
       "import sys\n"
       "sys.argv = ['audit', sys.stdin.read()]\n"
