@@ -125,9 +125,9 @@ def _check_ifc_geometry(ifc_path):
         except Exception:
             continue
 
-    # Detect cross-category solid overlaps (penetration > 5mm = 0.005m in all 3 axes).
-    # Skip same-class pairs here because same-service T-junctions/branches legitimately
-    # intersect their trunk; use inspect_ifc(clearance_mm=...) for stacked-tier clearances.
+    # Detect solid-to-solid overlaps (penetration > 5mm = 0.005m in all 3 axes)
+    # across MEP x obstacles, cross-class MEP x MEP, AND same-class MEP elbows/tees
+    # (which must be flush butt-jointed with 0 mm overlap & 0 mm gap).
     tol = 0.005
     clashes = []
     n = len(boxes)
@@ -135,8 +135,6 @@ def _check_ifc_geometry(ifc_path):
         c1, n1, g1, b1 = boxes[i]
         for j in range(i + 1, n):
             c2, n2, g2, b2 = boxes[j]
-            if c1 == c2:
-                continue
             if not ((g1 == "mep" and g2 == "struct") or (g2 == "mep" and g1 == "struct") or (g1 == "mep" and g2 == "mep")):
                 continue
             ox = min(b1[3], b2[3]) - max(b1[0], b2[0])
@@ -180,7 +178,7 @@ def _check_ifc_geometry(ifc_path):
         errs.append(f"IFC GEOMETRY EXTRACTION EMPTY in {ifc_path} (0 valid 3D shapes from {sum(counts.values())} products)")
     if clashes:
         errs.append(
-            f"3D IFC HARD CLASHES DETECTED in {ifc_path} ({len(clashes)}+ colliding pairs — verify clearances/elevations!): "
+            f"3D IFC HARD CLASHES DETECTED in {ifc_path} ({len(clashes)}+ colliding pairs — for same-service elbows/tees, butt-joint branches flush at the trunk's outer face with 0 mm overlap and 0 mm gap!): "
             + "; ".join(clashes[:8])
         )
     return note, errs

@@ -1048,29 +1048,36 @@ for elem in model.by_type("IfcProduct"):
     except Exception:
         continue
 
-tol = 0.005 - clearance_m
+tol = 0.002 - clearance_m
 clashes = []
 for i in range(len(boxes)):
     c1, n1, g1, b1 = boxes[i]
     for j in range(i + 1, len(boxes)):
         c2, n2, g2, b2 = boxes[j]
+        if not ((g1 == "mep" and g2 == "struct") or (g2 == "mep" and g1 == "struct") or (g1 == "mep" and g2 == "mep")):
+            continue
+        # For same-class MEP pairs, check solid interpenetration (> 2 mm on all 3 axes)
+        # even when clearance_m > 0, plus stacked vertical gap violations when clearance_m > 0.
         if c1 == c2:
-            # Skip same-class hard-clash checks so valid same-service T-junctions
-            # are never falsely flagged; vertical clearance between stacked tiers
-            # is reported separately in tightest_mep_vert_gaps (and when clearance_m > 0).
-            if g1 == "mep" and clearance_m > 0:
-                ox = min(b1[3], b2[3]) - max(b1[0], b2[0])
-                oy = min(b1[4], b2[4]) - max(b1[1], b2[1])
-                oz = min(b1[5], b2[5]) - max(b1[2], b2[2])
-                if ox > 0.05 and oy > 0.05 and -clearance_m < oz <= 0.005:
-                    clashes.append({
-                        "a": f"{c1}({n1})",
-                        "b": f"{c2}({n2})",
-                        "overlap_m": [round(ox, 4), round(oy, 4), round(oz, 4)],
-                        "z_m": [round(min(b1[5], b2[5]), 3), round(max(b1[2], b2[2]), 3)],
-                    })
-                    if len(clashes) >= 40:
-                        break
+            ox = min(b1[3], b2[3]) - max(b1[0], b2[0])
+            oy = min(b1[4], b2[4]) - max(b1[1], b2[1])
+            oz = min(b1[5], b2[5]) - max(b1[2], b2[2])
+            if ox > 0.002 and oy > 0.002 and oz > 0.002:
+                clashes.append({
+                    "a": f"{c1}({n1})",
+                    "b": f"{c2}({n2})",
+                    "overlap_m": [round(ox, 4), round(oy, 4), round(oz, 4)],
+                    "z_m": [round(max(b1[2], b2[2]), 3), round(min(b1[5], b2[5]), 3)],
+                })
+            elif clearance_m > 0 and ox > 0.05 and oy > 0.05 and -clearance_m < oz <= 0.002:
+                clashes.append({
+                    "a": f"{c1}({n1})",
+                    "b": f"{c2}({n2})",
+                    "overlap_m": [round(ox, 4), round(oy, 4), round(oz, 4)],
+                    "z_m": [round(min(b1[5], b2[5]), 3), round(max(b1[2], b2[2]), 3)],
+                })
+            if len(clashes) >= 40:
+                break
             continue
         if not ((g1 == "mep" and g2 == "struct") or (g2 == "mep" and g1 == "struct") or (g1 == "mep" and g2 == "mep")):
             continue
