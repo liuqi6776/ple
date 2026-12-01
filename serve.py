@@ -742,6 +742,16 @@ class RoleRunner:
     ]
 
   def append_user(self, text: str) -> None:
+    """Appends user text while guaranteeing no consecutive `role='user'` messages."""
+    if self.messages and self.messages[-1].get("role") == "user":
+      prev = self.messages[-1].get("content")
+      if isinstance(prev, str):
+        if text not in prev:
+          self.messages[-1]["content"] = f"{prev}\n\n{text}"
+        return
+      if isinstance(prev, list):
+        self.messages[-1]["content"] = list(prev) + [{"type": "text", "text": text}]
+        return
     self.messages.append({"role": "user", "content": text})
 
   async def run_until_answer(
@@ -806,50 +816,42 @@ class RoleRunner:
         self.session.final_message = text
 
       if not reply.calls:
-        if reply.finish == "length" and not visible(reply.text):
-          # Reasoning exhausted output ceiling before emitting any tool call or
-          # visible answer: step down reasoning effort and nudge immediate action.
+        if not visible(reply.text):
+          # Empty reply with no tool call (whether finish=='length' from reasoning
+          # exhaustion or finish=='stop'/other from bloated/wedged context): step
+          # down reasoning effort, compact bloated context, and avoid burning
+          # tokens in an empty-reply spiral.
           self.length_backoff = min(self.length_backoff + 1, 3)
           if self.messages and self.messages[-1].get("role") == "assistant":
             self.messages.pop()
           await self.session.log(
-              f"reasoning hit {self.max_output}-token limit before tool call;"
-              f" backoff={self.length_backoff}"
+              f"empty reply without tool call (finish={reply.finish},"
+              f" tokens={self.prompt_tokens}, backoff={self.length_backoff})"
           )
-          if nudges < 4:
+          max_empty_nudges = 3 if reply.finish == "length" else 2
+          if nudges < max_empty_nudges:
             nudges += 1
-            self.messages.append({
-                "role": "user",
-                "content": (
-                    f"Your previous turn hit the {self.max_output}-token output"
-                    " limit during internal reasoning before emitting a tool"
-                    " call. Keep reasoning brief and IMMEDIATELY emit your next"
-                    " concrete tool call (e.g., write/run a Python script under"
-                    " /tmp/ple_work/ via bash)."
-                ),
-            })
+            if nudges == 1 and (self.prompt_tokens > 100_000 or len(self.messages) > 24):
+              await self.compact(force=True)
+              self._last_compact_tokens = self.prompt_tokens
+            self.append_user(
+                f"Your previous turn produced no visible output or tool call"
+                f" (finish={reply.finish}). Keep reasoning brief and IMMEDIATELY"
+                " emit your next concrete tool call (e.g., run Python via bash"
+                " to finish and package deliverables) or provide your concise"
+                " final summary if all deliverables are verified on disk."
+            )
             continue
+          return text or ("" if self.role == "verifier" else self.session.final_message)
         if visible(reply.text) and reply.finish == "length":
           nudges, head, self.length_backoff = 0, head + reply.text, 0
-          self.messages.append({
-              "role": "user",
-              "content": (
-                  f"Your reply hit the {self.max_output}-token output limit."
-                  " Continue where it stopped, and write long content to files"
-                  " with write_file rather than in a reply."
-              ),
-          })
+          self.append_user(
+              f"Your reply hit the {self.max_output}-token output limit."
+              " Continue where it stopped, and write long content to files"
+              " with write_file rather than in a reply."
+          )
           continue
-        if visible(reply.text) or nudges >= 2:
-          return text or self.session.final_message
-        nudges += 1
-        self.messages.append({
-            "role": "user",
-            "content": (
-                "Continue the task; when complete, reply with your concise final summary."
-            ),
-        })
-        continue
+        return text or ("" if self.role == "verifier" else self.session.final_message)
 
       nudges, head, self.length_backoff = 0, "", 0
       self.last_tool_names = []
@@ -1013,10 +1015,7 @@ class RoleRunner:
           " numbers with units, and verification status."
       )
       finish_phase = "wrapup"
-    self.messages.append({
-        "role": "user",
-        "content": prompt_text,
-    })
+    self.append_user(prompt_text)
     left = self.session.time_left()
     if left is None:
       call_reserve = 0.0
@@ -1665,38 +1664,54 @@ class RoleRunner:
           f"context: pruned {pruned_imgs} image msg(s) and cut {len(cuts)} old tool result(s)"
       )
       self.prompt_tokens = self.estimate_prompt_tokens()
-      if not force or not self.context_window or self.prompt_tokens <= self.compact_at():
+      if not force and self.prompt_tokens <= self.compact_at():
         return True
 
-    # 3. Full structured engineering summary compaction
+    # 3. Full structured engineering summary compaction (triggers when forced or
+    #    when pruning alone still leaves context above compact_at()).
     cut = len(self.messages) - 6
-    while cut > 3 and self.messages[cut]["role"] == "tool":
+    while cut > 3 and self.messages[cut]["role"] != "assistant":
       cut -= 1
-    if cut < 10:
+    if cut < 8:
       return bool(pruned_imgs or cuts)
+    # Build clean summary request without consecutive user turns
+    sum_msgs = list(self.messages[:cut])
+    if sum_msgs and sum_msgs[-1].get("role") == "user" and isinstance(sum_msgs[-1].get("content"), str):
+      sum_msgs[-1] = {**sum_msgs[-1], "content": sum_msgs[-1]["content"] + "\n\n" + prompts.SUMMARY_PROMPT}
+    else:
+      sum_msgs.append({"role": "user", "content": prompts.SUMMARY_PROMPT})
     try:
       notes = await self.stream(
-          self.messages[:cut] + [{"role": "user", "content": prompts.SUMMARY_PROMPT}],
+          sum_msgs,
           "none",
           self.finish_margin,
           None,
           self.tracker.normalize_effort("medium", prefer_high=False),
       )
+      await self.record(notes, "compact")
+      text = visible(notes.text) if notes.finish is not None else ""
     except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
       await self.session.log(f"context: summary failed ({str(exc)[:200]})")
-      return bool(pruned_imgs or cuts)
-    await self.record(notes, "compact")
-    text = visible(notes.text) if notes.finish is not None else ""
+      text = ""
+    if not text and force and self.prompt_tokens > self.compact_at():
+      # Deterministic fallback handoff from live contract so wedged 300k+ contexts
+      # always shrink safely even during transient API hiccups.
+      c_str = json.dumps(self.shared.get("contract") or {}, indent=2, ensure_ascii=False)
+      text = f"Contract state preserved across compaction:\n```json\n{c_str}\n```"
     if not text:
       return bool(pruned_imgs or cuts)
     self.messages = (
         self.messages[:2]
-        + [{
-            "role": "user",
-            "content": (
-                "Engineering handoff notes (earlier turns compacted):\n" + text
-            ),
-        }]
+        + [
+            {
+                "role": "assistant",
+                "content": "Engineering handoff notes (earlier turns compacted):\n" + text,
+            },
+            {
+                "role": "user",
+                "content": "Continue seamlessly from the handoff notes and complete all required deliverables.",
+            },
+        ]
         + self.messages[cut:]
     )
     await self.session.log(f"context: replaced {cut - 2} messages with handoff notes")
@@ -2152,6 +2167,48 @@ class PLEApexHarness:
         left = self.session.time_left()
         if not ENABLE_VERIFIER:
           break
+        missing_primary = (
+            ENABLE_AUDIT_GATE
+            and not audit_ok
+            and (
+                "NO DELIVERABLE FILES" in audit_md
+                or "MISSING REQUIRED DELIVERABLE PATH" in audit_md
+            )
+        )
+        if missing_primary:
+          # Never burn 28 verifier turns auditing a non-existent deliverable;
+          # compact & give the worker one clean recovery shot if time allows.
+          if left is not None and left < finish_margin + 180:
+            break
+          await self.session.log(
+              "audit gate: primary deliverable still missing — skipping verifier and running compacted worker recovery"
+          )
+          if worker.prompt_tokens > 80_000 or len(worker.messages) > 20:
+            await worker.compact(force=True)
+            worker._last_compact_tokens = worker.prompt_tokens
+          before_tools = worker.tool_call_count
+          self.shared_state["phase"] = "FIX"
+          worker.append_user(
+              "CRITICAL: Your primary deliverable file is STILL MISSING on disk:\n\n"
+              f"{audit_md}\n\nIMMEDIATELY run a Python script via `bash` to finish"
+              " generating and packaging the exact required deliverable file at its"
+              " target path right now (check `/tmp/ple_work/` for your computed"
+              " scripts/data and assemble the complete final deliverable)."
+          )
+          summary = (
+              await worker.run_until_answer(
+                  reserve=finish_margin,
+                  update_final=True,
+                  max_turns=25,
+                  stage_phase="fix",
+              )
+              or summary
+          )
+          if worker.tool_call_count == before_tools:
+            # Worker produced zero tool calls even after forced compaction; stop cleanly.
+            await self.session.log("audit recovery produced 0 tool calls; stopping to avoid wasted tokens")
+            break
+          continue
         min_ver_time = 300 if round_idx == 0 else 540
         if left is not None and left < finish_margin + min_ver_time:
           break
