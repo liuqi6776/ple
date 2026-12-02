@@ -1,0 +1,18 @@
+The final delegated lateral load-path design package for **Continental Divide Data Center – Building B** has been updated, reconciled across all deliverables, verified, and packaged into:
+
+- `/filesystem/final_batch4__structural_task6_seismic_diaphragm_shear__blind/output/submission.zip` (`32,757 bytes`, containing `design_record.json`, `diaphragm_plan.dxf`, `seismic_calculations.xlsx`, `constraint_register.xlsx`, and `design_basis.md` at archive root, with no enclosing folder).
+
+### Summary of Deliverables & Verification
+1. **`diaphragm_plan.dxf`** (`AC1024`, units in feet, all 7 required layers populated):
+   - **E-W (`X`) Loading Plan** (`WALL_FORCE` layer) updated to match the exact governing E-W envelope across `S01, S02, S05, S07, S09, S11`: **`WALL S: F_x = 158.9 kips (S05 env.)`**, **`WALL N: F_x = 176.4 kips (S09 env.)`**, **`WALL W: F_x = 56.5 kips (S05 env.)`**, and **`WALL E: F_x = 62.5 kips (S05 env.)`**.
+   - **N-S (`Y`) Loading Plan** (`WALL_FORCE` layer) updated to match the exact governing N-S envelope across `S03, S04, S06, S08, S10, S12`: **`WALL S: F_x = 56.2 kips (S10 env.)`**, **`WALL N: F_x = 61.9 kips (S10 env.)`**, **`WALL W: F_x = 161.4 kips (S10 env.)`**, and **`WALL E: F_x = 167.7 kips (S08 env.)`**.
+   - **`TITLE` layer** synchronized to **`REV 1 - 2026-08-21 ISSUED FOR DELEGATED DESIGN`** matching the dedicated `REV | DATE | DESCRIPTION | BY` revision table (`REV 0`, `REV 1`) and explicitly stating **`DESIGN FORMAT: LRFD`**.
+2. **`constraint_register.xlsx`** (`CONSTRAINT REGISTER`, 60 atomic rows):
+   - Row 7 (`SDC-02 Rev 2`, `Section 1`) updated to **`Adopted per ARM 24.301.131`** so every row cites strictly one governing document, $\le 3$ clauses, and $\le 8$ numeric tokens, with zero superseded document references and full coverage of all active project and library documents (including `PC-101 Rev 2`).
+3. **`seismic_calculations.xlsx`** (`WEIGHTS`, `BASE_SHEAR`, `DIAPHRAGM_FORCES`, `WALL_FORCES`, `PARAPET_ANCHORAGE`, `CHORD_FORCES`):
+   - Verified `Formula Errors Found: 0 (CLEAN)` with cached values populated for all formula cells, covering `base` (`W = 2,270.50 kips`, `V = 312.19 kips`), `future` (`W = 2,286.50 kips`, `V = 314.39 kips`), and `erection` (`0.5x`, `V = 156.10 kips`; `S11`: `60.29 kips`, `334.9 plf`; `S12`: `81.52 kips`, `452.9 plf`), plus Vierendeel opening-chord demands (`OP-1*`, `OP-2*`).
+4. **`design_record.json` & `design_basis.md`**:
+   - **SFRS & Format**: `intermediate_precast` (`R = 4.0`, `Cd = 4.0`, `Omega0_collector = 2.0`), **LRFD**, SDC **D**, Risk Category **III** (`Ie = 1.25`), Site Class **D** (`SDS = 0.44`, `SD1 = 0.24`), $T_a = 0.2435\text{ s}$, $C_s = 0.1375$.
+   - **Deck Zones & Deflection**: `Z1:P5, Z2:P4, Z3:P3, Z4:P4, Z5:P3, Z6:P2, Z7:P2, Z8:P4, Z9:P4, Z10:P4, Z11:P4, Z12:P4`; maximum amplified semi-rigid deflection is **`3.654 in`** (final `S01`–`S10`) and **`3.826 in`** (`S12` erection) $\le 4.0\text{ in}$.
+   - **Panel Connections & Parapet Anchorage**: `JC0` isolated panel piers; `BA1` on North (`28` panels), `BA2` on South/West/East (`53` panels); parapet lever transfer `316.07 plf` ($h_{\text{trib}} = 17.1607\text{ ft}$), anchorage force $0.2 k_a I_e W_p = 858.04\text{ plf}$ ($k_a = 2.0$), `WA1` ($\phi T_n = 7.05\text{ kip}$) at `8 ft` (S/N: `6.86 kip`) and `6 ft` (W/E: `5.15 kip`) with `30 ft x 30 ft` subdiaphragms ($L/D = 1.0 \le 2.5$).
+   - **Installed Cost (`PROC-114`, 81 panels, exact net zone areas)**: **`$320,741.60`** (`$74,258.40` below the `$395,000.00` capital cap).
