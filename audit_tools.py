@@ -58,10 +58,13 @@ fallback_ts = int(cfg.get("baseline_ts") or 0)
 candidate_roots = cfg.get("roots") or []
 expected_paths = cfg.get("expected_paths") or []
 read_tokens = set(str(x).lower() for x in (cfg.get("read_files") or []) if x)
+has_8num_rule = bool(cfg.get("has_8num_rule", False))
+no_row_cap = bool(cfg.get("no_row_cap", False))
 
 baseline = {}
 baseline_ts = fallback_ts
 active_corpus = []
+template_schemas = dict(cfg.get("template_schemas") or {})
 snap_path = "/tmp/ple_baseline_snapshot.json"
 if os.path.isfile(snap_path):
     try:
@@ -70,8 +73,16 @@ if os.path.isfile(snap_path):
         baseline = sdata.get("snapshot") or {}
         baseline_ts = int(sdata.get("ts") or fallback_ts)
         active_corpus = sdata.get("active_corpus") or []
+        if not template_schemas:
+            template_schemas = sdata.get("template_schemas") or {}
     except Exception:
         pass
+
+
+def _norm_tpl_key(label):
+    bname = os.path.basename(str(label).split("::")[-1])
+    stem, ext = os.path.splitext(bname)
+    return re.sub(r"[\s._-]*template$", "", stem, flags=re.I).lower() + ext.lower()
 
 raw_roots = []
 for cand in candidate_roots:
@@ -237,35 +248,73 @@ def _audit_xlsx(source, label):
     uncached = 0
     reg_notes = []
     sheets = list(wb_f.sheetnames)
-    is_reg_file = "register" in os.path.basename(label).lower()
+    is_reg_file = "register" in os.path.basename(str(label).split("::")[-1]).lower()
+    tpl = template_schemas.get(_norm_tpl_key(label))
+    tpl_sheets = (tpl.get("sheets") or {}) if (tpl and tpl.get("type") == "xlsx") else {}
+    if tpl_sheets:
+        sheets_low_map = {s.strip().lower(): s for s in sheets}
+        missing_sh = [ts for ts in tpl_sheets if ts.strip().lower() not in sheets_low_map]
+        if missing_sh:
+            errs.append(
+                f"MISSING TEMPLATE WORKSHEET(S) in {label}: missing {missing_sh} required by `{tpl.get('path')}`!"
+            )
 
     for sn in sheets:
         ws_f = wb_f[sn]
         ws_v = wb_v[sn]
         headers = None
+        raw_headers = []
         sn_low = sn.strip().lower()
+        tpl_sh_info = None
+        for tsn, tsv in tpl_sheets.items():
+            if tsn.strip().lower() == sn_low:
+                tpl_sh_info = tsv
+                break
+        tpl_col1_low = {str(k).strip().lower() for k in ((tpl_sh_info or {}).get("col1_keys") or [])}
+        seen_col1_low = set()
         check_reg = False
-        doc_col = clause_col = -1
+        doc_col = clause_col = val_col = -1
         reg_rows = 0
+        data_row_cnt = 0
         distinct_docs = set()
         blank_doc = []
         blank_clause = []
         superseded_rows = []
         over8_rows = []
         over3_cl_rows = []
+        total_pollution_rows = []
+        prose_footer_rows = []
+        stacked_subtable_rows = []
+        saw_blank_after_data = False
+        is_freeform_sheet = (
+            tpl_sh_info is None
+            and sn_low in ("basis", "notes", "summary", "readme", "instructions", "findings", "cover", "toc", "overview", "calc", "calcs", "calculations", "analysis")
+        )
 
         for r_i, (rf, rv) in enumerate(zip(ws_f.iter_rows(values_only=True), ws_v.iter_rows(values_only=True)), 1):
             if r_i > 2000:
                 break
             if r_i == 1:
-                headers = [str(x).strip().lower() if x is not None else "" for x in rv]
+                raw_headers = [str(x).strip() if x is not None else "" for x in rv]
+                headers = [h.lower() for h in raw_headers]
+                if tpl_sh_info and tpl_sh_info.get("headers"):
+                    req_h = list(tpl_sh_info["headers"])
+                    req_norm = [re.sub(r"\s+", " ", h.strip().lower()) for h in req_h]
+                    act_nonempty = [h for h in raw_headers if h]
+                    act_norm = [re.sub(r"\s+", " ", h.strip().lower()) for h in act_nonempty]
+                    if len(req_norm) >= 2 and act_norm[:len(req_norm)] != req_norm:
+                        errs.append(
+                            f"TEMPLATE COLUMN HEADER MISMATCH in {label}::{sn}: template `{tpl.get('path')}` requires leading columns {req_h}, got {act_nonempty[:len(req_h)]} — preserve exact template column names and order!"
+                        )
                 if (
                     ("document" in headers and "clause" in headers)
-                    and not any(k in sn_low for k in ("instruction", "note", "reject", "exclud"))
+                    and not any(k in sn_low for k in ("instruction", "note", "reject", "exclud", "finding"))
                 ):
                     check_reg = True
                     doc_col = headers.index("document")
                     clause_col = headers.index("clause")
+                    if "value" in headers:
+                        val_col = headers.index("value")
             for c_i, (vf, vv) in enumerate(zip(rf, rv), 1):
                 if isinstance(vv, str) and vv.strip() in EXCEL_ERRORS:
                     formula_errs.append(f"{sn}!R{r_i}C{c_i}={vv.strip()}")
@@ -273,29 +322,75 @@ def _audit_xlsx(source, label):
                     formula_cnt += 1
                     if vv is None:
                         uncached += 1
-            if check_reg and r_i > 1 and r_i <= 600:
+            if r_i > 1 and r_i <= 800:
                 non_empty = [str(x).strip() for x in rv if x is not None and str(x).strip() != ""]
                 if not non_empty:
+                    if data_row_cnt >= 2:
+                        saw_blank_after_data = True
                     continue
-                reg_rows += 1
-                dval = str(rv[doc_col]).strip() if doc_col < len(rv) and rv[doc_col] is not None else ""
-                cval = str(rv[clause_col]).strip() if clause_col < len(rv) and rv[clause_col] is not None else ""
-                if not dval:
-                    blank_doc.append(r_i)
-                else:
-                    distinct_docs.add(dval)
-                    d_up = dval.upper()
-                    if "SUPERSEDED" in d_up or "CANCELLED" in d_up or "CANCELED" in d_up:
-                        superseded_rows.append(f"R{r_i}:{dval[:40]}")
-                if not cval:
-                    blank_clause.append(r_i)
-                else:
-                    cl_parts = [p for p in re.split(r"[,;&]+", cval) if p.strip()]
-                    if len(cl_parts) > 3:
-                        over3_cl_rows.append(r_i)
-                row_txt = " ".join(non_empty)
-                if len(re.findall(r"\d+(?:\.\d+)?", row_txt)) > 8:
-                    over8_rows.append(r_i)
+                data_row_cnt += 1
+                c0_str = str(rv[0]).strip() if rv and rv[0] is not None else ""
+                if c0_str:
+                    seen_col1_low.add(c0_str.lower())
+                if check_reg:
+                    reg_rows += 1
+                    dval = str(rv[doc_col]).strip() if doc_col < len(rv) and rv[doc_col] is not None else ""
+                    cval = str(rv[clause_col]).strip() if clause_col < len(rv) and rv[clause_col] is not None else ""
+                    vval = str(rv[val_col]).strip() if val_col >= 0 and val_col < len(rv) and rv[val_col] is not None else ""
+                    if not dval:
+                        blank_doc.append(r_i)
+                    else:
+                        distinct_docs.add(dval)
+                        if re.search(r"\b(?:superseded|cancel+ed|obsolete|adjacent\s+parcel|other\s+building|for\s+information)\b", dval, re.I) or re.search(r"\b(?:not\s+the\s+basis|not\s+used\s+as|excluded\s+from\s+basis)\b", vval, re.I):
+                            superseded_rows.append(f"R{r_i}:{dval[:40]}")
+                    if not cval:
+                        blank_clause.append(r_i)
+                    else:
+                        cl_parts = [p for p in re.split(r"[,;&]+", cval) if p.strip()]
+                        if len(cl_parts) > 3:
+                            over3_cl_rows.append(r_i)
+                    row_txt = " ".join(non_empty)
+                    if len(re.findall(r"\d+(?:\.\d+)?", row_txt)) > 8:
+                        over8_rows.append(r_i)
+                elif not is_freeform_sheet:
+                    n_hdrs = len([h for h in (headers or []) if h])
+                    if n_hdrs >= 3:
+                        if saw_blank_after_data and len(non_empty) >= 2:
+                            stacked_subtable_rows.append(f"R{r_i}:`{(c0_str or non_empty[0])[:35]}`")
+                        if c0_str:
+                            blank_mid = sum(1 for x in rv[1:n_hdrs] if x is None or str(x).strip() == "")
+                            if "total" not in tpl_col1_low and (
+                                re.match(r"^\s*(?:total(?:\s+|$)|grand\s+total|subtotal|whole[\s_-]*building)\b", c0_str, re.I)
+                                or (
+                                    n_hdrs >= 4
+                                    and blank_mid >= max(2, n_hdrs - 2)
+                                    and re.search(r"\b(?:total|subtotal|whole[\s_-]*building|installed\s+cost)\b", c0_str, re.I)
+                                )
+                            ):
+                                total_pollution_rows.append(f"R{r_i}:`{c0_str[:40]}`")
+                            elif len(c0_str) > 90 and blank_mid == (n_hdrs - 1):
+                                prose_footer_rows.append(f"R{r_i}:`{c0_str[:45]}...`")
+
+        if tpl_sh_info and tpl_sh_info.get("col1_keys"):
+            miss_k = [k for k in tpl_sh_info["col1_keys"] if k.strip().lower() not in seen_col1_low]
+            if miss_k:
+                errs.append(
+                    f"MISSING TEMPLATE ROW KEY(S) in {label}::{sn}: missing {miss_k[:10]} required by `{tpl.get('path')}`!"
+                )
+
+        if not check_reg and data_row_cnt >= 2:
+            if total_pollution_rows:
+                errs.append(
+                    f"SUMMARY/TOTAL ROW POLLUTION in {label}::{sn} ({', '.join(total_pollution_rows[:4])}): structured one-record-per-item sheets (Cost, BOM, Photometric, schedules) are summed/iterated programmatically across ALL rows — remove summary/TOTAL rows so sums are not doubled!"
+                )
+            if stacked_subtable_rows:
+                errs.append(
+                    f"STACKED SUB-TABLE / POST-BLANK ROWS IN STRUCTURED SHEET {label}::{sn} ({', '.join(stacked_subtable_rows[:4])}): keep strictly ONE contiguous rectangular table per structured worksheet (move secondary schedules or breakdowns to separate extra sheets or `design_basis.md`, NEVER stack multiple tables below blank rows in a data sheet!)"
+                )
+            if prose_footer_rows:
+                errs.append(
+                    f"PROSE FOOTNOTE ROW IN STRUCTURED TABLE {label}::{sn} ({', '.join(prose_footer_rows[:4])}): move narrative notes to `design_basis.md` or a `NOTE` column instead of appending blank-column prose rows!"
+                )
 
         if check_reg:
             if blank_doc:
@@ -303,12 +398,22 @@ def _audit_xlsx(source, label):
             if blank_clause:
                 errs.append(f"BLANK CLAUSE CELL(S) in register {label}::{sn}: rows {blank_clause[:10]}")
             if superseded_rows:
-                errs.append(f"SUPERSEDED/CANCELLED DOCUMENT CITED IN REGISTER {label}::{sn}: {', '.join(superseded_rows[:8])}")
+                errs.append(
+                    f"SUPERSEDED OR NON-GOVERNING DOCUMENT IN REGISTER {label}::{sn}: {', '.join(superseded_rows[:8])} — Register must list ONLY active governing requirements applied (put rejected/superseded exclusions in `design_basis.md` or `Findings`, NEVER in `Register`!)"
+                )
+            if not no_row_cap and is_reg_file and reg_rows > 150:
+                errs.append(
+                    f"REGISTER EXCEEDS 150-ROW READER CAP in {label}::{sn} ({reg_rows} rows): graders read at most the first 150 rows, silently truncating rows 151+! Consolidate sub-clauses (up to 3 clauses/row) and place ALL hard governing criteria first so total rows <= 145!"
+                )
             rn = f"reg[{sn}]:rows={reg_rows},docs={len(distinct_docs)}"
-            if over8_rows:
-                rn += f",WARN_over8_nums={len(over8_rows)}(rows:{over8_rows[:8]})"
-            if over3_cl_rows:
-                rn += f",WARN_over3_clauses={len(over3_cl_rows)}(rows:{over3_cl_rows[:8]})"
+            if has_8num_rule and over8_rows:
+                errs.append(
+                    f"REGISTER EXCEEDS <=8 NUMBERS PER ROW RULE in {label}::{sn}: {len(over8_rows)} row(s) exceed 8 numeric tokens (rows {over8_rows[:12]}) — shorten numeric prose so EVERY row has <= 8 numbers!"
+                )
+            if has_8num_rule and over3_cl_rows:
+                errs.append(
+                    f"REGISTER EXCEEDS <=3 CLAUSES PER ROW RULE in {label}::{sn}: {len(over3_cl_rows)} row(s) cite >3 clauses (rows {over3_cl_rows[:12]})!"
+                )
             if is_reg_file and reg_rows < 20:
                 rn += ",WARN_sparse_register"
             reg_notes.append(rn)
@@ -356,12 +461,63 @@ def _audit_dxf(raw_bytes, label):
         doc = ezdxf.read(io.StringIO(txt))
         msp = doc.modelspace()
         ents = list(msp)
-        layers = sorted({e.dxf.layer for e in ents if hasattr(e, "dxf") and e.dxf.hasattr("layer")})
+        ent_layers = sorted({e.dxf.layer for e in ents if hasattr(e, "dxf") and e.dxf.hasattr("layer")})
+        all_layers_up = {ly.dxf.name.upper() for ly in doc.layers if ly.dxf.name} | {l.upper() for l in ent_layers}
         if not ents:
             return "", [f"EMPTY DXF MODELSPACE (0 entities) in {label}"]
-        return f"{os.path.basename(label)}(dxf:{len(ents)}ents,{len(layers)}layers)", []
+        d_errs = []
+        tpl = template_schemas.get(_norm_tpl_key(label))
+        if tpl and tpl.get("type") == "dxf" and tpl.get("layers"):
+            miss_ly = [ly for ly in tpl["layers"] if ly.upper() not in all_layers_up]
+            if miss_ly:
+                d_errs.append(
+                    f"MISSING TEMPLATE DXF LAYER(S) in {label}: missing {miss_ly} required by `{tpl.get('path')}`!"
+                )
+        return f"{os.path.basename(label)}(dxf:{len(ents)}ents,{len(ent_layers)}layers)", d_errs
     except Exception as exc:
         return "", [f"INVALID DXF {label}: {exc}"]
+
+
+def _audit_json_bytes(raw_bytes, label):
+    try:
+        obj = json.loads(raw_bytes.decode("utf-8-sig", errors="replace"))
+    except Exception as exc:
+        err_tag = "INVALID JSON IN ZIP" if "::" in str(label) else "INVALID JSON"
+        return "", [f"{err_tag} {label}: {exc}"]
+    j_errs = []
+    tpl = template_schemas.get(_norm_tpl_key(label))
+    if tpl and tpl.get("type") == "json" and isinstance(obj, dict):
+        def _chk_j(schema_node, cur_obj, prefix=""):
+            if not isinstance(schema_node, dict) or not isinstance(cur_obj, dict):
+                return
+            for k, meta in schema_node.items():
+                kp = f"{prefix}.{k}" if prefix else k
+                if k not in cur_obj:
+                    j_errs.append(f"missing key `{kp}`")
+                    continue
+                val = cur_obj[k]
+                kind = meta.get("_kind")
+                ph = meta.get("_placeholder")
+                if val is None:
+                    j_errs.append(f"null value at `{kp}`")
+                elif isinstance(val, str) and (
+                    (val.strip().startswith("<") and val.strip().endswith(">"))
+                    or (ph and val.strip().lower() == ph.lower())
+                ):
+                    j_errs.append(f"unedited placeholder `{val[:35]}` at `{kp}`")
+                elif kind == "dyn_dict":
+                    if not isinstance(val, dict) or not val:
+                        j_errs.append(f"empty dict at `{kp}`")
+                    elif any(str(dk).startswith("<") for dk in val.keys()):
+                        j_errs.append(f"unedited placeholder key in `{kp}`")
+                elif kind == "dict" and isinstance(val, dict):
+                    _chk_j(meta.get("children") or {}, val, kp)
+        _chk_j(tpl.get("schema") or {}, obj)
+        if j_errs:
+            return "", [
+                f"TEMPLATE JSON SCHEMA MISMATCH in {label} vs `{tpl.get('path')}`: {', '.join(j_errs[:10])} — populate EVERY required template key!"
+            ]
+    return f"{os.path.basename(str(label).split('::')[-1])}(json:ok)", []
 
 
 def _audit_pdf(raw_bytes, label):
@@ -496,11 +652,10 @@ for item in changed[:80]:
                             if dnote:
                                 member_notes.append(dnote)
                         elif mext == ".json":
-                            try:
-                                json.loads(raw_b.decode("utf-8-sig", errors="replace"))
-                                member_notes.append(f"{info.filename}(json:ok)")
-                            except Exception as exc:
-                                issues.append(f"INVALID JSON IN ZIP {mlabel}: {exc}")
+                            jnote, jerrs = _audit_json_bytes(raw_b, mlabel)
+                            issues.extend(jerrs)
+                            if jnote:
+                                member_notes.append(jnote)
                         elif mext == ".md":
                             mnote, merrs = _audit_md_json_blocks(raw_b, mlabel)
                             issues.extend(merrs)
@@ -626,9 +781,12 @@ for item in changed[:80]:
 
     elif ext == ".json":
         try:
-            with open(p, "r", encoding="utf-8-sig") as fh:
-                json.load(fh)
-            details.append(f"JSON `{p}` ({sz}B): syntax OK")
+            with open(p, "rb") as fh:
+                raw_b = fh.read()
+            jnote, jerrs = _audit_json_bytes(raw_b, p)
+            issues.extend(jerrs)
+            if jnote:
+                details.append(f"JSON `{p}` ({sz}B): {jnote}")
         except Exception as exc:
             issues.append(f"INVALID JSON {p}: {exc}")
 
@@ -748,12 +906,21 @@ async def run_deterministic_audit(
     if r and r not in roots:
       roots.append(r)
 
-  expected_paths = extract_expected_deliverables(getattr(session, "instruction", "") or "")
+  instr_txt = getattr(session, "instruction", "") or ""
+  expected_paths = extract_expected_deliverables(instr_txt)
+  has_8num_rule = bool(
+      re.search(r"(?:at\s+most|more\s+than)\s+(?:eight|8)\s+numbers", instr_txt, re.I)
+  )
+  no_row_cap = bool(
+      re.search(r"no\s+required\s+number\s+of\s+rows", instr_txt, re.I)
+  )
   payload = json.dumps({
       "baseline_ts": baseline_ts,
       "roots": roots,
       "expected_paths": expected_paths,
       "read_files": sorted(set(read_files or []))[:400],
+      "has_8num_rule": has_8num_rule,
+      "no_row_cap": no_row_cap,
   })
   wrapped = (
       "import sys\n"

@@ -49,6 +49,7 @@ snapshot = {}
 active_corpus = []
 superseded_files = []
 scanned_pdfs = []
+template_files = []
 seen_real = set()
 ext_counts = {}
 flagged_files = []
@@ -77,7 +78,10 @@ for root in root_paths:
             ext_counts[ext] = ext_counts.get(ext, 0) + 1
             if len(files) < 260:
                 files.append((fpath, size))
-            if ext in CORPUS_EXTS and "/output/" not in fpath.lower() and "/.helpers_cache/" not in fpath.lower():
+            norm_fp = fpath.replace("\\", "/").lower()
+            if ("/templates/" in norm_fp or "/template/" in norm_fp) and ext in (".xlsx", ".xlsm", ".json", ".dxf", ".csv") and len(template_files) < 25:
+                template_files.append(fpath)
+            if ext in CORPUS_EXTS and "/output/" not in norm_fp and "/.helpers_cache/" not in norm_fp:
                 if SUPERSEDED_PAT.search(fpath):
                     if len(superseded_files) < 80:
                         superseded_files.append(fpath)
@@ -143,6 +147,75 @@ for cp in active_corpus:
     dname = os.path.dirname(cp) or "/"
     corpus_dirs[dname] = corpus_dirs.get(dname, 0) + 1
 
+
+def _extract_json_tpl(obj, depth=0):
+    if depth > 3 or not isinstance(obj, dict):
+        return {}
+    out = {}
+    for k, v in obj.items():
+        ks = str(k)
+        if ks.startswith("<") or ks.startswith("_"):
+            continue
+        if isinstance(v, dict):
+            has_dyn = any(str( ck ).startswith("<") for ck in v.keys())
+            out[ks] = {"_kind": "dyn_dict" if has_dyn else "dict", "children": _extract_json_tpl(v, depth + 1)}
+        elif isinstance(v, list):
+            out[ks] = {"_kind": "list"}
+        else:
+            meta = {"_kind": "scalar"}
+            if isinstance(v, str):
+                vs = v.strip()
+                if (vs.startswith("<") and vs.endswith(">")) or " or " in vs.lower():
+                    meta["_placeholder"] = vs
+            out[ks] = meta
+    return out
+
+
+template_schemas = {}
+for tf in template_files:
+    try:
+        tbase = os.path.basename(tf)
+        tstem, text = os.path.splitext(tbase)
+        norm_key = re.sub(r"[\s._-]*template$", "", tstem, flags=re.I).lower() + text.lower()
+        if text.lower() in (".xlsx", ".xlsm"):
+            import openpyxl
+            wb = openpyxl.load_workbook(tf, data_only=True, read_only=True)
+            sh_map = {}
+            for sn in wb.sheetnames:
+                rows = list(wb[sn].iter_rows(values_only=True))
+                r1 = [str(c).strip() for c in (rows[0] if rows else []) if c is not None and str(c).strip() != ""]
+                c1_keys = []
+                for rr in rows[1:35]:
+                    if rr and rr[0] is not None:
+                        v0 = str(rr[0]).strip()
+                        tail_vals = list(rr[1:len(r1)]) + [None] * max(0, len(r1) - len(rr))
+                        if (
+                            v0
+                            and len(r1) >= 2
+                            and not v0.startswith(("<", "(", "["))
+                            and not re.match(r"^(?:e\.?g\.?\b|example\b|sample\b|placeholder\b|tbd\b)", v0, re.I)
+                            and any(x is None or str(x).strip() == "" for x in tail_vals)
+                        ):
+                            c1_keys.append(v0)
+                sh_map[sn] = {"headers": r1, "col1_keys": c1_keys}
+            wb.close()
+            template_schemas[norm_key] = {"type": "xlsx", "path": tf, "sheets": sh_map}
+        elif text.lower() == ".json":
+            jobj = json.loads(open(tf, "r", encoding="utf-8").read())
+            if isinstance(jobj, dict):
+                template_schemas[norm_key] = {"type": "json", "path": tf, "schema": _extract_json_tpl(jobj)}
+        elif text.lower() == ".dxf":
+            import ezdxf
+            ddoc = ezdxf.readfile(tf)
+            lyrs = sorted({
+                ly.dxf.name for ly in ddoc.layers
+                if ly.dxf.name and ly.dxf.name.upper() not in ("0", "DEFPOINTS")
+            })
+            if lyrs:
+                template_schemas[norm_key] = {"type": "dxf", "path": tf, "layers": lyrs}
+    except Exception:
+        pass
+
 try:
     with open("/tmp/ple_baseline_snapshot.json", "w", encoding="utf-8") as sf:
         json.dump({
@@ -152,6 +225,7 @@ try:
             "active_corpus": active_corpus,
             "superseded_files": superseded_files,
             "scanned_pdfs": scanned_pdfs,
+            "template_schemas": template_schemas,
         }, sf)
 except Exception:
     pass
@@ -188,6 +262,7 @@ print(json.dumps({
     "corpus_dirs": dict(sorted(corpus_dirs.items(), key=lambda kv: -kv[1])[:12]),
     "superseded_files": superseded_files,
     "scanned_pdfs": scanned_pdfs,
+    "template_schemas": template_schemas,
     "flagged_files": flagged_files,
     "eml_index": eml_index,
     "py_pkgs": sorted(py_pkgs.keys()),
@@ -241,6 +316,7 @@ async def run_recon(
   scanned_pdfs: list[str] = data.get("scanned_pdfs") or []
   corpus_dirs: dict[str, int] = data.get("corpus_dirs") or {}
   active_corpus_count: int = int(data.get("active_corpus_count") or 0)
+  template_schemas: dict[str, Any] = data.get("template_schemas") or {}
   eml_index: list[dict[str, str]] = data.get("eml_index") or []
   py_pkgs: list[str] = data.get("py_pkgs") or []
   cli_tools: list[str] = data.get("cli_tools") or []
@@ -289,6 +365,24 @@ async def run_recon(
     )
     for p in scanned_pdfs[:20]:
       lines.append(f"  - `{p}`")
+  if template_schemas:
+    lines.append(
+        f"- **📐 Deliverable Template Schemas (`templates/`, {len(template_schemas)} detected — PRESERVE EXACT SHEET NAMES, LEADING COLUMN HEADERS, JSON KEYS & DXF LAYERS!)**:"
+    )
+    for tkey, tinfo in sorted(template_schemas.items())[:12]:
+      ttype = tinfo.get("type")
+      if ttype == "xlsx":
+        sh_desc = "; ".join(
+            f"`{sn}`({', '.join(sv.get('headers') or [])})"
+            for sn, sv in list((tinfo.get("sheets") or {}).items())[:10]
+        )
+        lines.append(f"  - `{tinfo.get('path')}` -> target `{tkey}`: {sh_desc}")
+      elif ttype == "json":
+        jkeys = ", ".join(f"`{k}`" for k in list((tinfo.get("schema") or {}).keys())[:15])
+        lines.append(f"  - `{tinfo.get('path')}` -> target `{tkey}` keys: {jkeys}")
+      elif ttype == "dxf":
+        lyrs = ", ".join(f"`{l}`" for l in (tinfo.get("layers") or [])[:15])
+        lines.append(f"  - `{tinfo.get('path')}` -> target `{tkey}` layers: {lyrs}")
   if active_corpus_count >= 12 and corpus_dirs:
     dir_summary = ", ".join(f"`{d}` ({c} files)" for d, c in list(corpus_dirs.items())[:8])
     lines.append(
