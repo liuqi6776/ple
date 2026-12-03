@@ -1,29 +1,27 @@
 name: ple-apex
-model_api: openai-compatible/deepseek-flash
-install: UV_PYTHON_INSTALL_MIRROR=https://registry.npmmirror.com/-/binary/python-build-standalone
-  uv venv --python 3.12 /opt/harness/venv && uv pip install --python /opt/harness/venv/bin/python
-  --default-index https://mirrors.aliyun.com/pypi/simple -r {src}/requirements.txt
-  && uv pip uninstall --python /opt/harness/venv/bin/python opencv-python && uv pip
-  install --python /opt/harness/venv/bin/python --default-index https://mirrors.aliyun.com/pypi/simple
-  'opencv-python-headless>=4.10.0,<6' && /opt/harness/venv/bin/python -c "from rapidocr_onnxruntime
-  import RapidOCR; RapidOCR()"
+model_api: google-cloud/gemini-4-neon
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+  && uv pip uninstall --python /opt/harness/venv/bin/python opencv-python
+  && uv pip install --python /opt/harness/venv/bin/python "opencv-python-headless>=4.10.0,<6"
+  && /opt/harness/venv/bin/python -c "from rapidocr_onnxruntime import RapidOCR; RapidOCR()"
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
-  MAX_OUTPUT_TOKENS: auto
-  COMPACT_AT_TOKENS: auto
-  EFFORT_POLICY: peak
-  ENABLE_RECON: '1'
-  ENABLE_VISION: '1'
-  ENABLE_SUBAGENTS: '1'
-  ENABLE_AUDIT_GATE: '1'
-  ENABLE_VERIFIER: '1'
-  ENABLE_PROCEDURAL_GRAPH: '0'
-  ENABLE_MEMORY_GRAPH: '1'
-  ENABLE_ONTOLOGY_GRAPH: '1'
-  MG_SILENT: '1'
-  MAX_VERIFY_ROUNDS: '2'
-  VERIFIER_MAX_TURNS: '28'
-  WORKER_MAX_TURNS: '200'
-  FIX_MAX_TURNS: '40'
-  OFFLOAD_CHARS: '24000'
-model_base_url: https://api.deepseek.com/v1
+  MAX_OUTPUT_TOKENS: "auto"
+  COMPACT_AT_TOKENS: "auto"
+  EFFORT_POLICY: "peak"
+  ENABLE_RECON: "1"
+  ENABLE_VISION: "1"
+  ENABLE_SUBAGENTS: "1"
+  ENABLE_AUDIT_GATE: "1"
+  ENABLE_VERIFIER: "1"
+  ENABLE_PROCEDURAL_GRAPH: "0"
+  ENABLE_MEMORY_GRAPH: "1"
+  ENABLE_ONTOLOGY_GRAPH: "1"
+  MG_SILENT: "1"
+  MAX_VERIFY_ROUNDS: "2"
+  VERIFIER_MAX_TURNS: "28"
+  WORKER_MAX_TURNS: "200"
+  FIX_MAX_TURNS: "40"
+  OFFLOAD_CHARS: "24000"
