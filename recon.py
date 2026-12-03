@@ -39,11 +39,16 @@ for real, cand in sorted(raw_roots, key=lambda x: len(x[0])):
     roots.append((real, cand))
 root_paths = [cand for _, cand in roots]
 
-SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".cache", "site-packages"}
+SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".cache", "site-packages", ".apps_data"}
 REV_PAT = re.compile(r"(task\.md|readme\.md|rev[\s._-]*\d+|addend|supersed|correspond|email|comment|markup|rfi|submittal|final|issued|revision|\.eml$)", re.I)
+SUPERSEDED_PAT = re.compile(r"(supersed|cancel+ed|obsolete|void(?:ed)?|archive[ds]?|do[\s._-]*not[\s._-]*use)", re.I)
+CORPUS_EXTS = {".pdf", ".docx", ".doc", ".xlsx", ".xlsm", ".xls", ".csv", ".dxf", ".eml", ".md", ".txt", ".json", ".ifc", ".sec"}
 
 files = []
 snapshot = {}
+active_corpus = []
+superseded_files = []
+scanned_pdfs = []
 seen_real = set()
 ext_counts = {}
 flagged_files = []
@@ -72,6 +77,13 @@ for root in root_paths:
             ext_counts[ext] = ext_counts.get(ext, 0) + 1
             if len(files) < 260:
                 files.append((fpath, size))
+            if ext in CORPUS_EXTS and "/output/" not in fpath.lower() and "/.helpers_cache/" not in fpath.lower():
+                if SUPERSEDED_PAT.search(fpath):
+                    if len(superseded_files) < 80:
+                        superseded_files.append(fpath)
+                else:
+                    if len(active_corpus) < 200:
+                        active_corpus.append(fpath)
             if REV_PAT.search(fpath) and len(flagged_files) < 60:
                 flagged_files.append(fpath)
             if ext == ".eml" and len(eml_index) < 35:
@@ -87,9 +99,60 @@ for root in root_paths:
                 except Exception:
                     pass
 
+# Detect scanned / image-only PDFs up front (via fitz OR pdftotext fallback!) so neither text search nor text-only models miss them!
+_fitz = None
+try:
+    import fitz as _fitz
+except Exception:
+    pass
+_pdftotext = shutil.which("pdftotext")
+_pdfinfo = shutil.which("pdfinfo")
+for pdf_p in active_corpus[:80]:
+    if not pdf_p.lower().endswith(".pdf") or len(scanned_pdfs) >= 25:
+        continue
+    try:
+        if os.path.getsize(pdf_p) > 25 * 1024 * 1024:
+            continue
+        if _fitz is not None:
+            doc = _fitz.open(pdf_p)
+            n_pg = len(doc)
+            chars = sum(len((doc[i].get_text("text") or "").strip()) for i in range(min(n_pg, 4)))
+            doc.close()
+            if n_pg > 0 and chars < 40:
+                scanned_pdfs.append(f"{pdf_p} ({n_pg}p)")
+        elif _pdftotext:
+            import subprocess
+            out = subprocess.run(
+                [_pdftotext, "-f", "1", "-l", "4", pdf_p, "-"],
+                capture_output=True, text=True, timeout=8,
+            ).stdout or ""
+            if len(out.strip()) < 40:
+                n_pg_s = "?p"
+                if _pdfinfo:
+                    inf = subprocess.run([_pdfinfo, pdf_p], capture_output=True, text=True, timeout=5).stdout or ""
+                    for ln in inf.splitlines():
+                        if ln.lower().startswith("pages:"):
+                            n_pg_s = f"{ln.split(':', 1)[1].strip()}p"
+                            break
+                scanned_pdfs.append(f"{pdf_p} ({n_pg_s})")
+    except Exception:
+        pass
+
+corpus_dirs = {}
+for cp in active_corpus:
+    dname = os.path.dirname(cp) or "/"
+    corpus_dirs[dname] = corpus_dirs.get(dname, 0) + 1
+
 try:
     with open("/tmp/ple_baseline_snapshot.json", "w", encoding="utf-8") as sf:
-        json.dump({"ts": baseline_ts, "roots": root_paths, "snapshot": snapshot}, sf)
+        json.dump({
+            "ts": baseline_ts,
+            "roots": root_paths,
+            "snapshot": snapshot,
+            "active_corpus": active_corpus,
+            "superseded_files": superseded_files,
+            "scanned_pdfs": scanned_pdfs,
+        }, sf)
 except Exception:
     pass
 
@@ -121,6 +184,10 @@ print(json.dumps({
     "total_files": len(snapshot),
     "ext_counts": dict(sorted(ext_counts.items(), key=lambda kv: -kv[1])[:20]),
     "files": files,
+    "active_corpus_count": len(active_corpus),
+    "corpus_dirs": dict(sorted(corpus_dirs.items(), key=lambda kv: -kv[1])[:12]),
+    "superseded_files": superseded_files,
+    "scanned_pdfs": scanned_pdfs,
     "flagged_files": flagged_files,
     "eml_index": eml_index,
     "py_pkgs": sorted(py_pkgs.keys()),
@@ -170,13 +237,17 @@ async def run_recon(
   files: list[list[Any]] = data.get("files") or []
   ext_counts: dict[str, int] = data.get("ext_counts") or {}
   flagged: list[str] = data.get("flagged_files") or []
+  superseded: list[str] = data.get("superseded_files") or []
+  scanned_pdfs: list[str] = data.get("scanned_pdfs") or []
+  corpus_dirs: dict[str, int] = data.get("corpus_dirs") or {}
+  active_corpus_count: int = int(data.get("active_corpus_count") or 0)
   eml_index: list[dict[str, str]] = data.get("eml_index") or []
   py_pkgs: list[str] = data.get("py_pkgs") or []
   cli_tools: list[str] = data.get("cli_tools") or []
 
   lines = [
       "## Phase 0 Workspace Manifest (Auto-Discovered Before Turn 1)",
-      f"- **Workdir**: `{data.get('workdir', session.workdir)}` | **Scanned Roots**: `{', '.join(data.get('roots') or [])}` | **Total Files**: `{total_files}`",
+      f"- **Workdir**: `{data.get('workdir', session.workdir)}` | **Scanned Roots**: `{', '.join(data.get('roots') or [])}` | **Total Files**: `{total_files}` | **Active Engineering Docs**: `{active_corpus_count}`",
   ]
   if ext_counts:
     ext_str = ", ".join(f"{k}:{v}" for k, v in ext_counts.items())
@@ -206,6 +277,24 @@ async def run_recon(
       lines.append(
           f"  - `{em['path']}` | Date: `{em['date']}` | From: `{em['from']}` | Subject: {em['subject']}"
       )
+  if superseded:
+    lines.append(
+        f"- **Superseded / Cancelled / Archive Paths ({len(superseded)} — DO NOT cite as active requirements!)**:"
+    )
+    for p in superseded[:20]:
+      lines.append(f"  - `{p}`")
+  if scanned_pdfs:
+    lines.append(
+        f"- **⚠️ Scanned / Image-Only PDFs ({len(scanned_pdfs)} — `pdftotext` returns empty; MUST inspect via `inspect_pdf_pages(..., ocr=True)` which provides offline OCR + visual frames!)**:"
+    )
+    for p in scanned_pdfs[:20]:
+      lines.append(f"  - `{p}`")
+  if active_corpus_count >= 12 and corpus_dirs:
+    dir_summary = ", ".join(f"`{d}` ({c} files)" for d, c in list(corpus_dirs.items())[:8])
+    lines.append(
+        f"- **⚡ Large Active Corpus (`{active_corpus_count}` active files across {dir_summary})**: "
+        "**MANDATORY TURN-1 PARALLEL DISCOVERY** — call `delegate_subagents` on Turn 1 with 3–4 parallel read-only specialists partitioned across these folders (including `inspect_pdf_pages` on any scanned PDFs above!) so 100% of active documents, governing clauses, schedules, and revisions are extracted before writing solver code!"
+    )
   if flagged:
     lines.append(
         "- **Revision / Correspondence / Review-Flagged Paths** (check timestamps & latest authority!):"

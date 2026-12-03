@@ -29,8 +29,10 @@ import types
 from typing import Any
 
 import audit_tools
+import memory_graph
 import openai
 import pareto_ctrl
+import procedural_graph
 import prompts
 import recon
 import taskbridge
@@ -42,39 +44,147 @@ RESPONSES_ONLY = re.compile(
     r"/v1/responses|not supported.{0,80} in /v1/chat/completions"
 )
 
-COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "160000"))
-LARGE_CONTEXT_MODELS = ("gemini-4", "gemini-3", "deepseek-")
-TOOL_RESULT_CHARS = 24_000
-OFFLOAD_CHARS = int(os.environ.get("OFFLOAD_CHARS", "14000"))
+def _parse_int_or_auto(raw: str, auto_val: int) -> int:
+  s = (raw or "").strip().lower()
+  if not s or s == "auto":
+    return auto_val
+  try:
+    v = int(s)
+    return v if v > 0 else auto_val
+  except ValueError:
+    return auto_val
+
+
+def default_max_output_tokens(model_name: str) -> int:
+  """Selects optimal max completion ceiling per model family unless overridden."""
+  low = (model_name or "").lower()
+  if "gpt-6" in low:
+    auto_val = 128_000
+  elif any(m in low for m in ("gemini-4", "deepseek-")):
+    auto_val = 65_536
+  else:
+    auto_val = 32_000
+  return _parse_int_or_auto(os.environ.get("MAX_OUTPUT_TOKENS", "auto"), auto_val)
+
+
+def default_compact_tokens(model_name: str) -> int:
+  """Selects cache-preserving compaction threshold (~72% of window) per model family."""
+  low = (model_name or "").lower()
+  if any(m in low for m in ("gemini-4", "gemini-3", "claude-opus-5", "claude-sonnet-4")):
+    auto_val = 720_000
+  elif any(m in low for m in ("deepseek-", "gpt-6", "glm-5")):
+    auto_val = 200_000
+  elif any(m in low for m in ("gpt-oss", "llama", "gemma")):
+    auto_val = 96_000
+  else:
+    auto_val = 180_000
+  return _parse_int_or_auto(os.environ.get("COMPACT_AT_TOKENS", "auto"), auto_val)
+
+
+def default_vision_supported(model_name: str) -> bool:
+  """Returns False for known text-only model families so OCR+Vector bridge activates on Call 1."""
+  if not ENABLE_VISION:
+    return False
+  low = (model_name or "").lower()
+  if any(m in low for m in ("deepseek-", "gpt-oss")):
+    return False
+  return True
+
+
+COMPACT_AT_TOKENS = default_compact_tokens(MODEL)
+LARGE_CONTEXT_MODELS = ("gemini-4", "gemini-3", "deepseek-", "claude-opus-5")
+TOOL_RESULT_CHARS = 28_000
+OFFLOAD_CHARS = int(os.environ.get("OFFLOAD_CHARS", "24000"))
 DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
 MAX_PARALLEL_TOOLS = 6
+MAX_SUBAGENT_BATCHES = 4
 PARALLEL_SAFE_TOOLS = frozenset({
     "read_file",
     "inspect_pdf_pages",
     "inspect_pdf_vectors",
     "inspect_image",
+    "inspect_ifc",
     "inspect_spreadsheet",
     "inspect_docx",
     "inspect_dxf",
     "inspect_email",
-    "inspect_ifc",
     "search_documents",
     "mcp_find",
 })
-KEEP_RECENT_RESULTS = 10
+KEEP_RECENT_RESULTS = 12
 MAX_LIVE_IMAGES = 6
 FINISH_MARGIN_SEC = 180
 RETRY_WAITS = (5, 10, 20, 30, 45, 60, 60, 90, 90, 120)
 
 ENABLE_RECON = os.environ.get("ENABLE_RECON", "1") == "1"
 ENABLE_VISION = os.environ.get("ENABLE_VISION", "1") == "1"
+ENABLE_SUBAGENTS = os.environ.get("ENABLE_SUBAGENTS", "1") == "1"
 ENABLE_AUDIT_GATE = os.environ.get("ENABLE_AUDIT_GATE", "1") == "1"
 ENABLE_VERIFIER = os.environ.get("ENABLE_VERIFIER", "1") == "1"
+ENABLE_PROCEDURAL_GRAPH = os.environ.get("ENABLE_PROCEDURAL_GRAPH", "0") == "1"
+ENABLE_MEMORY_GRAPH = os.environ.get("ENABLE_MEMORY_GRAPH", "1") == "1"
+MG_SILENT = os.environ.get("MG_SILENT", "1") == "1"
 MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "2"))
 VERIFIER_MAX_TURNS = int(os.environ.get("VERIFIER_MAX_TURNS", "28"))
-WORKER_MAX_TURNS = int(os.environ.get("WORKER_MAX_TURNS", "180"))
+WORKER_MAX_TURNS = int(os.environ.get("WORKER_MAX_TURNS", "200"))
 FIX_MAX_TURNS = int(os.environ.get("FIX_MAX_TURNS", "40"))
+
+_FILE_REF_RE = re.compile(
+    r"[\w\-. ()/]+\.(?:pdf|docx|doc|xlsx|xlsm|xls|csv|dxf|eml|md|txt|json|ifc|sec)\b",
+    re.I,
+)
+
+
+def extract_file_refs(text: str) -> set[str]:
+  """Extracts referenced project file paths and basenames from tool args/output."""
+  if not text:
+    return set()
+  out: set[str] = set()
+  for m in _FILE_REF_RE.finditer(text[:40_000]):
+    tok = m.group(0).strip().strip("\"'`()[]")
+    if not tok:
+      continue
+    out.add(tok.lower())
+    bn = posixpath.basename(tok).lower()
+    if bn:
+      out.add(bn)
+  return out
+
+
+def is_verdict_pass(verdict_text: str) -> bool:
+  """Returns True only when a non-empty verifier verdict passes without major defects."""
+  v = (verdict_text or "").strip()
+  if not v:
+    return False
+  up = v.upper()
+  has_major = ("[CRITICAL" in up) or ("[OPTIMIZATION" in up)
+  if has_major:
+    return False
+  if (
+      "VERDICT: PASS" in up
+      or v.strip("*_. \r\n\t").upper() == "PASS"
+      or ("FIX_REQUIRED" in up and not has_major)
+  ):
+    return True
+  if "FIX_REQUIRED" not in up and any(
+      phrase in up
+      for phrase in (
+          "ALL 5 GATES PASS",
+          "ALL GATES PASS",
+          "ZERO CONFIRMED DEFECTS",
+          "NO CRITICAL OR MAJOR",
+          "PRIOR FINDINGS — RESOLVED",
+          "PRIOR FINDINGS - RESOLVED",
+      )
+  ):
+    return True
+  return False
+
+
+def verdict_has_critical(verdict_text: str) -> bool:
+  """Returns True if verifier flagged a confirmed [CRITICAL G=0] defect."""
+  return "[CRITICAL" in (verdict_text or "").upper()
 
 CONTEXT_FULL = re.compile(
     r"context.?(length|window|size|limit)|maximum context|too many"
@@ -131,7 +241,7 @@ client = openai.AsyncOpenAI(
     base_url=os.environ.get("MODEL_BASE_URL"),
     api_key=os.environ.get("MODEL_API_KEY") or "none",
     max_retries=0,
-    timeout=900,
+    timeout=openai.Timeout(240.0, connect=30.0, read=180.0, write=120.0),
 )
 
 
@@ -162,14 +272,24 @@ CORE_TOOLS = [
         command={"type": "string"},
         timeout_sec={
             "type": "integer",
-            "description": "Timeout in seconds (default 120, max 600).",
+            "description": "Timeout in seconds (default 300, max 600).",
         },
     ),
     make_tool(
         "read_file",
-        "Read a UTF-8 text file from the task container.",
+        "Read a file from the task container: text files return numbered lines"
+        " (supports offset and limit pagination); PNG/JPEG/GIF/WEBP images"
+        " automatically return as visual inspection frames.",
         ["path"],
         path={"type": "string"},
+        offset={
+            "type": "integer",
+            "description": "1-based starting line number for text files (default 1).",
+        },
+        limit={
+            "type": "integer",
+            "description": "Max lines to return for text files (default 1200).",
+        },
     ),
     make_tool(
         "write_file",
@@ -214,6 +334,7 @@ VISION_AND_OFFICE_TOOLS = [
         },
         include_text={"type": "boolean", "description": "Include extracted text (default true)."},
         grid={"type": "boolean", "description": "Optional [0..1] coordinate grid overlay (default false; set true only if you want grid ticks for cropping)."},
+        ocr={"type": "boolean", "description": "Optional offline OCR extraction on dense schedules/labels (default false; auto-enabled on text-only models)."},
     ),
     make_tool(
         "inspect_pdf_vectors",
@@ -238,6 +359,7 @@ VISION_AND_OFFICE_TOOLS = [
             "description": "Optional normalized [x0, y0, x1, y1] zoom box in [0,1].",
         },
         grid={"type": "boolean", "description": "Optional [0..1] coordinate grid overlay (default false; set true only if you want grid ticks for cropping)."},
+        ocr={"type": "boolean", "description": "Optional offline OCR extraction on dense schedules/labels (default false; auto-enabled on text-only models)."},
     ),
     make_tool(
         "inspect_ifc",
@@ -344,6 +466,43 @@ MCP_DISCOVERY_TOOLS = [
         arguments={"type": "object"},
     ),
 ]
+
+SUBAGENT_TOOL = make_tool(
+    "delegate_subagents",
+    "Run 1 to 4 focused, strictly READ-ONLY engineering specialist sub-agents"
+    " IN PARALLEL inside isolated fresh contexts and return their structured"
+    " findings. Ideal on 8+ file corpora to extract 100% of clauses, drawings,"
+    " schedules, permits/emails, or independently re-derive calculations"
+    " without bloating your main context window.",
+    ["tasks"],
+    tasks={
+        "type": "array",
+        "description": "1 to 4 parallel read-only specialist assignments.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Short specialist title, e.g. 'Specs & Addenda Extractor'.",
+                },
+                "goal": {
+                    "type": "string",
+                    "description": "Exact extraction or calculation question to answer, including required output structure.",
+                },
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Specific container file paths or directories assigned to this specialist.",
+                },
+                "max_turns": {
+                    "type": "integer",
+                    "description": "Tool-turn cap for this specialist (default 10, max 14).",
+                },
+            },
+            "required": ["name", "goal"],
+        },
+    },
+)
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -694,7 +853,7 @@ def stream_error(error: Any) -> openai.OpenAIError:
 
 
 class RoleRunner:
-  """Runs one streaming tool-calling conversation (Worker or Verifier)."""
+  """Runs one streaming tool-calling conversation (Worker, Verifier, or Subagent)."""
 
   def __init__(
       self,
@@ -707,6 +866,11 @@ class RoleRunner:
       shared_state: dict[str, Any],
       finish_margin: float,
       read_only: bool = False,
+      pg: procedural_graph.ProceduralGraphRuntime | None = None,
+      mg: memory_graph.EngineeringMemoryGraph | None = None,
+      max_parallel_tools: int = MAX_PARALLEL_TOOLS,
+      subagent_tools: list[dict[str, Any]] | None = None,
+      mcp_prompt_section: str = "",
   ):
     self.role = role
     self.session = session
@@ -716,10 +880,15 @@ class RoleRunner:
     self.shared = shared_state
     self.finish_margin = finish_margin
     self.read_only = read_only
+    self.pg = pg
+    self.mg = mg
+    self.max_parallel_tools = max(1, max_parallel_tools)
+    self.subagent_tools = subagent_tools
+    self.mcp_prompt_section = mcp_prompt_section
 
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
-    self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+    self.output_ceiling = default_max_output_tokens(MODEL)
     self.context_window: int | None = None
     self.max_output = self.output_ceiling
     self.token_limit = "max_completion_tokens"
@@ -733,7 +902,10 @@ class RoleRunner:
     self.length_backoff = 0
     self.visual_call_count = 0
     self._visual_nudged = False
+    self._budget_80_warned = False
+    self.subagent_batches_used = 0
     self._last_compact_tokens = 0
+    self._just_compacted = False
 
   def start(self, system_prompt: str, user_prompt: str) -> None:
     self.messages = [
@@ -763,6 +935,12 @@ class RoleRunner:
       stage_phase: str | None = None,
   ) -> str:
     nudges, head, stage_turns = 0, "", 0
+    stage_start_left = self.session.time_left()
+    stage_budget = (
+        max(1.0, stage_start_left - reserve)
+        if stage_start_left is not None
+        else None
+    )
     while stage_turns < max_turns:
       left = self.session.time_left()
       if left is not None and left < reserve:
@@ -770,7 +948,11 @@ class RoleRunner:
       phase = (
           "verify"
           if self.role == "verifier"
-          else (stage_phase or str(self.shared.get("phase") or "DISCOVERY").lower())
+          else (
+              "subagent"
+              if self.role == "subagent"
+              else (stage_phase or str(self.shared.get("phase") or "DISCOVERY").lower())
+          )
       )
       effort = self.tracker.choose_effort(
           role=self.role,
@@ -798,6 +980,10 @@ class RoleRunner:
       except (OutOfTime, CutOff):
         return await self.finish("Time budget reached for this stage.", reserve=self.finish_margin)
       except (openai.APIError, StreamCut) as exc:
+        if self.tracker.total.calls == 0 and self.role == "worker":
+          # Exit with non-zero error before any model output so PLE Stage 2
+          # counts this task as "not started" and retries up to 3 attempts!
+          raise
         await self.session.log(
             f"transient model error exhausted retries ({str(exc)[:220]}); wrapping up gracefully"
         )
@@ -817,10 +1003,8 @@ class RoleRunner:
 
       if not reply.calls:
         if not visible(reply.text):
-          # Empty reply with no tool call (whether finish=='length' from reasoning
-          # exhaustion or finish=='stop'/other from bloated/wedged context): step
-          # down reasoning effort, compact bloated context, and avoid burning
-          # tokens in an empty-reply spiral.
+          # Empty reply without tool call: step down reasoning effort without
+          # wiping conversation history unless context is genuinely >65% full!
           self.length_backoff = min(self.length_backoff + 1, 3)
           if self.messages and self.messages[-1].get("role") == "assistant":
             self.messages.pop()
@@ -831,18 +1015,41 @@ class RoleRunner:
           max_empty_nudges = 3 if reply.finish == "length" else 2
           if nudges < max_empty_nudges:
             nudges += 1
-            if nudges == 1 and (self.prompt_tokens > 100_000 or len(self.messages) > 24):
+            if nudges >= 2 and self.prompt_tokens > int(self.compact_at() * 0.65):
               await self.compact(force=True)
               self._last_compact_tokens = self.prompt_tokens
-            self.append_user(
-                f"Your previous turn produced no visible output or tool call"
-                f" (finish={reply.finish}). Keep reasoning brief and IMMEDIATELY"
-                " emit your next concrete tool call (e.g., run Python via bash"
-                " to finish and package deliverables) or provide your concise"
-                " final summary if all deliverables are verified on disk."
-            )
+            if reply.finish == "length":
+              if nudges == 1:
+                self.append_user(
+                    "CRITICAL OVERTHINKING TRAP (`finish=length`): Your internal"
+                    " chain-of-thought exhausted the entire output token ceiling"
+                    " and was cut off BEFORE emitting any tool call! DO NOT derive"
+                    " 3D geometry, meshes, coordinates, or full programs mentally!"
+                    " Think for AT MOST 5 short sentences, and IMMEDIATELY invoke"
+                    " `bash` to write and run a small step-1 Python prototype in"
+                    " `/tmp/ple_work/step1.py` (<= 80 lines) so Python computes"
+                    " and prints the numbers iteratively!"
+                )
+              else:
+                self.append_user(
+                    "EMERGENCY MICRO-STEP (`finish=length` repeated): Spend AT"
+                    " MOST 2 sentences in internal reasoning and IMMEDIATELY call"
+                    " `bash` with a short <= 30-line Python script in"
+                    " `/tmp/ple_work/` right now! Do NOT plan the whole solution"
+                    " in your head!"
+                )
+            else:
+              self.append_user(
+                  f"Your previous turn produced no visible output or tool call"
+                  f" (finish={reply.finish}). Keep reasoning brief and IMMEDIATELY"
+                  " emit your next concrete tool call (e.g., run Python via bash"
+                  " to finish and package deliverables) or provide your concise"
+                  " final summary if all deliverables are verified on disk."
+              )
             continue
-          return text or ("" if self.role == "verifier" else self.session.final_message)
+          return text or (
+              "" if self.role in ("verifier", "subagent") else self.session.final_message
+          )
         if visible(reply.text) and reply.finish == "length":
           nudges, head, self.length_backoff = 0, head + reply.text, 0
           self.append_user(
@@ -851,17 +1058,18 @@ class RoleRunner:
               " with write_file rather than in a reply."
           )
           continue
-        return text or ("" if self.role == "verifier" else self.session.final_message)
+        return text or (
+            "" if self.role in ("verifier", "subagent") else self.session.final_message
+        )
 
       nudges, head, self.length_backoff = 0, "", 0
       self.last_tool_names = []
       self.pending_images = []
       call_pairs = list(zip(reply.calls.values(), arguments))
 
-      # Execute contiguous PARALLEL_SAFE_TOOLS batches concurrently (up to 6 at
-      # once under PLE's 8-request limit) while preserving exact call order and
-      # running mutating tools sequentially.
-      sem = asyncio.Semaphore(MAX_PARALLEL_TOOLS)
+      # Execute contiguous PARALLEL_SAFE_TOOLS batches concurrently while
+      # respecting PLE's 8-request container limit across sub-agents.
+      sem = asyncio.Semaphore(self.max_parallel_tools)
 
       async def _exec_one(
           call: dict[str, Any], args: dict[str, Any] | str
@@ -937,34 +1145,84 @@ class RoleRunner:
         if any(t in ("write_file", "edit_file") for t in self.last_tool_names) or stage_turns >= 20:
           self.shared["phase"] = "COMPUTE"
 
-      # Periodically append lightweight remaining-time and milestone reminders
+      # Cache-Preserving Dual-Graph (v2.1 Procedural Graph + v2.2 Memory Graph)
+      pg_guidance = ""
+      mg_guidance = ""
+      if self.role == "worker" and (self.pg is not None or self.mg is not None):
+        graph_batch = [
+            (call, args, result)
+            for (_, args), (call, result, _) in zip(call_pairs, executed)
+        ]
+        if self.pg is not None:
+          pg_guidance = self.pg.observe_turn(
+              graph_batch,
+              shared_state=self.shared,
+              stage_turns=stage_turns,
+              max_turns=max_turns,
+              mcp_names=set(self.mcp.keys()),
+              just_compacted=self._just_compacted,
+          )
+          self._just_compacted = False
+          if pg_guidance:
+            await self.session.log(f"pg: {pg_guidance.strip().splitlines()[0]}")
+        if self.mg is not None:
+          mg_guidance = self.mg.observe_turn(
+              graph_batch,
+              shared_state=self.shared,
+              mcp_names=set(self.mcp.keys()),
+              current_pg_node=(self.pg.state.current_node if self.pg is not None else ""),
+              stage_turns=stage_turns,
+          )
+          if mg_guidance:
+            await self.session.log(f"mg: {mg_guidance.strip().splitlines()[0]}")
+
+      # Clean Hermes-style 80% budget wrap-up + sparse milestone pacing (zero mid-turn spam)
       left = self.session.time_left()
       reminders = []
       if left is not None:
         mins = max(0, int((left - reserve) // 60))
-        if mins <= 30 or stage_turns % 5 == 0:
-          reminders.append(f"{mins} minutes left in this stage")
-      if self.role == "worker" and max_turns >= 80:
-        if stage_turns == 35:
+        if (
+            self.role == "worker"
+            and stage_budget is not None
+            and stage_budget >= 300
+            and not self._budget_80_warned
+            and (left - reserve) <= stage_budget * 0.20
+        ):
+          self._budget_80_warned = True
           reminders.append(
-              "Milestone (turn 35): lock your design/computation and build a complete compliant v1 deliverable early at its exact target path"
+              f"80% of stage time budget used ({mins} min left) — stop open-ended exploration and ensure all final deliverables are generated, verified via verify_constraints.py, and packaged at exact target paths!"
           )
-        elif stage_turns == 75:
+        elif mins <= 20 and stage_turns % 5 == 0:
+          reminders.append(f"{mins} minutes left in this stage")
+      if self.role == "worker" and max_turns >= 120:
+        if stage_turns == 45:
           reminders.append(
-              "Milestone (turn 75): ensure all required deliverable files are written on disk, reconciled across files, and programmatically verified for G=1"
+              "Milestone (turn 45): ensure your design contract is locked and emit a complete compliant v1 deliverable early at its exact target path"
+          )
+        elif stage_turns == 110:
+          reminders.append(
+              "Milestone (turn 110): ensure all required deliverable files are written on disk, reconciled across files, and programmatically verified for G=1"
           )
         elif stage_turns == max_turns - 15:
           reminders.append(
               "CRITICAL: only 15 turns left in this stage — write and verify every required deliverable file at its exact target path IMMEDIATELY"
           )
-      if self.role == "verifier" and max_turns >= 12:
+      elif self.role == "subagent" and stage_turns == max_turns - 2:
+        reminders.append(
+            "FINAL 2 SUB-AGENT TURNS: stop opening new files and return your dense structured findings citing exact file paths and clauses now!"
+        )
+      if self.role == "verifier" and max_turns >= 10:
         if stage_turns == max_turns // 2:
           reminders.append(
-              f"Audit midpoint (turn {stage_turns}/{max_turns}): ensure ALL 5 audit gates are covered — including compliance/constraint register coverage & row rules, citation/licensing rules, cross-file numeric reconciliation, CAD/PDF integrity, and core physics/math re-computation"
+              f"Audit midpoint (turn {stage_turns}/{max_turns}): ensure ALL 5 audit gates are covered — including UNREAD ACTIVE SOURCE FILES, compliance/constraint register coverage & row rules, citation/licensing rules, cross-file numeric reconciliation, CAD/PDF integrity, and independent core physics/math re-computation"
           )
         elif stage_turns == max_turns - 5:
           reminders.append(
               "Audit wrap-up (5 tool turns left): finish remaining high-risk checks now and emit your concrete VERDICT: PASS or VERDICT: FIX_REQUIRED with numbered [CRITICAL G=0] / [OPTIMIZATION O'] items"
+          )
+        elif stage_turns == max_turns - 2:
+          reminders.append(
+              "FINAL 2 TOOL TURNS: stop opening new files and IMMEDIATELY emit your structured VERDICT: PASS or VERDICT: FIX_REQUIRED!"
           )
       if (
           self.role == "worker"
@@ -975,8 +1233,12 @@ class RoleRunner:
         reminders.append(
             "Efficiency tip: 48+ visual inspections used — combine targeted visual verification with inspect_pdf_vectors, inspect_dxf, or Python verification scripts in /tmp/ple_work/ to complete deliverables accurately within budget"
         )
-      if reminders:
-        note_str = "\n[" + " | ".join(reminders) + "]"
+      if reminders or pg_guidance or mg_guidance:
+        note_str = ("\n[" + " | ".join(reminders) + "]") if reminders else ""
+        if pg_guidance:
+          note_str += pg_guidance
+        if mg_guidance:
+          note_str += mg_guidance
         if self.messages[-1]["role"] == "tool":
           self.messages[-1]["content"] += note_str
         elif (
@@ -1001,13 +1263,20 @@ class RoleRunner:
     if self.role == "verifier":
       prompt_text = (
           f"{why} Stop calling tools now and immediately emit your structured"
-          " audit verdict strictly in the required format: either `VERDICT: PASS`"
+          " audit verdict strictly in the required format (FIRST LINE MUST BE"
+          " `VERDICT: PASS` or `VERDICT: FIX_REQUIRED`): either `VERDICT: PASS`"
           " (ONLY if every critical gate passed with zero confirmed defects) or"
           " `VERDICT: FIX_REQUIRED` followed by a numbered list of every confirmed"
           " `[CRITICAL G=0]` defect and material `[OPTIMIZATION O']` opportunity"
           " (naming exact file, sheet/row, clause, and discrepancy)."
       )
       finish_phase = "verify"
+    elif self.role == "subagent":
+      prompt_text = (
+          f"{why} Stop calling tools now and immediately return your dense,"
+          " verbatim-cited structured report answering your assigned goal."
+      )
+      finish_phase = "subagent"
     else:
       prompt_text = (
           f"{why} Stop calling tools now and reply with your final summary:"
@@ -1040,7 +1309,35 @@ class RoleRunner:
       text = visible(reply.text)
     except (CutOff, openai.OpenAIError, OutOfTime):
       text = ""
-    if self.role == "verifier":
+    if not text:
+      # Rescue empty finish() (e.g., high-effort thinking exhaustion on large
+      # 24-turn verifier contexts): compact old tool payloads and retry ONCE at
+      # low effort so verdicts/summaries never silently return empty.
+      left2 = self.session.time_left()
+      if left2 is None or left2 > 35:
+        await self.session.log(
+            f"{self.role} finish() returned empty at effort={effort}; running compacted low-effort rescue"
+        )
+        if self.prompt_tokens > 80_000 or len(self.messages) > 20:
+          await self.compact(force=True)
+        low_effort = self.tracker.normalize_effort("low", prefer_high=False)
+        rescue_budget = 120.0 if left2 is None else min(120.0, max(25.0, left2 - 10.0))
+        rescue_reserve = 0.0 if left2 is None else max(5.0, left2 - rescue_budget)
+        self.append_user(
+            "Emit your concise structured response IMMEDIATELY without further thinking or tool calls."
+        )
+        try:
+          reply2 = await self.complete(
+              tool_choice="none",
+              reserve=rescue_reserve,
+              head="",
+              effort=low_effort,
+              phase=finish_phase,
+          )
+          text = visible(reply2.text)
+        except (CutOff, openai.OpenAIError, OutOfTime):
+          text = ""
+    if self.role in ("verifier", "subagent"):
       return text
     return text or self.session.final_message
 
@@ -1181,12 +1478,7 @@ class RoleRunner:
     )
 
   def compact_at(self) -> int:
-    base_threshold = COMPACT_AT_TOKENS
-    if (
-        base_threshold == 160000
-        and any(m in MODEL.lower() for m in LARGE_CONTEXT_MODELS)
-    ):
-      base_threshold = 240_000
+    base_threshold = default_compact_tokens(MODEL)
     if not self.context_window:
       return base_threshold
     room = min(self.output_ceiling, self.context_window // 2)
@@ -1387,11 +1679,61 @@ class RoleRunner:
       self.pending_images.extend(imgs)
     return txt
 
+  def _record_read_path(self, path: str) -> None:
+    if not path:
+      return
+    full = self._resolve_path(path)
+    rf = self.shared.setdefault("read_files", set())
+    rf.add(full.lower())
+    bn = posixpath.basename(full).lower()
+    if bn:
+      rf.add(bn)
+
   async def _run_tool_with_images(
       self, name: str, args: dict[str, Any]
   ) -> tuple[str, list[dict[str, str]]]:
     await self.session.log(f"[{self.role}] {name} {json.dumps(args)[:350]}")
     try:
+      # Hard Verifier Anti-Contamination Sandbox: strictly forbid reading/executing
+      # Worker scratchpad files under `/tmp/ple_work/` so Verifier must audit independently.
+      if self.role == "verifier":
+        for p_key in ("path", "root"):
+          if args.get(p_key):
+            norm_p = posixpath.normpath(self._resolve_path(str(args[p_key])))
+            if norm_p == "/tmp/ple_work" or norm_p.startswith("/tmp/ple_work/"):
+              return (
+                  "error: Independent Verifier is strictly forbidden from reading files in"
+                  " `/tmp/ple_work/` (Worker's scratchpad) to prevent self-confirmation bias."
+                  " Audit ONLY primary workspace corpus files and final deliverables on disk,"
+                  " and write clean independent verification scripts in `/tmp/ple_verify/`."
+              ), []
+        if name == "bash" and re.search(
+            r"(?:/tmp/)?ple_work(?:/|\b)", str(args.get("command", ""))
+        ):
+          return (
+              "error: Independent Verifier is strictly forbidden from accessing"
+              " `/tmp/ple_work/` (Worker's scratchpad) to prevent self-confirmation bias."
+              " Audit ONLY primary workspace corpus files and final deliverables on disk,"
+              " and write clean independent verification scripts in `/tmp/ple_verify/`."
+          ), []
+
+      if name in (
+          "read_file",
+          "inspect_pdf_pages",
+          "inspect_pdf_vectors",
+          "inspect_image",
+          "inspect_ifc",
+          "inspect_spreadsheet",
+          "inspect_docx",
+          "inspect_dxf",
+          "inspect_email",
+      ) and args.get("path"):
+        self._record_read_path(str(args["path"]))
+      elif name == "bash" and args.get("command"):
+        self.shared.setdefault("read_files", set()).update(
+            extract_file_refs(str(args["command"]))
+        )
+
       if name == "update_contract":
         c = self.shared.setdefault("contract", {})
         if "phase" in args:
@@ -1402,7 +1744,12 @@ class RoleRunner:
             c[k] = args[k]
         return f"Contract updated (phase={self.shared.get('phase')}).", []
 
+      if name == "delegate_subagents":
+        out = await self._run_delegate_subagents(args)
+        return await self._maybe_offload("subagent", out), []
+
       if name == "inspect_pdf_pages":
+        vis_ok = bool(self.shared.get("vision_supported", True))
         text, imgs = await vision_tools.inspect_pdf_pages(
             self.session,
             path=str(args["path"]),
@@ -1411,7 +1758,22 @@ class RoleRunner:
             crop=args.get("crop"),
             include_text=bool(args.get("include_text", True)),
             grid=args.get("grid"),
+            ocr=bool(args.get("ocr", False)) or not vis_ok,
         )
+        if not vis_ok:
+          imgs = []
+          vec_pages = vision_tools._parse_pages(str(args.get("pages", "1")), 999)[:2]
+          vec_blocks: list[str] = []
+          for p_idx in vec_pages:
+            v_out = await vision_tools.inspect_pdf_vectors(
+                self.session,
+                path=str(args["path"]),
+                page=p_idx + 1,
+            )
+            if v_out and not v_out.startswith("error:"):
+              vec_blocks.append(clip(v_out, 7500))
+          if vec_blocks:
+            text = text + "\n\n" + "\n\n".join(vec_blocks)
         return clip(text), imgs
 
       if name == "inspect_pdf_vectors":
@@ -1424,13 +1786,15 @@ class RoleRunner:
         return await self._maybe_offload("pdfvec", out), []
 
       if name == "inspect_image":
+        vis_ok = bool(self.shared.get("vision_supported", True))
         text, imgs = await vision_tools.inspect_image(
             self.session,
             path=str(args["path"]),
             crop=args.get("crop"),
             grid=args.get("grid"),
+            ocr=bool(args.get("ocr", False)) or not vis_ok,
         )
-        return clip(text), imgs
+        return clip(text), (imgs if vis_ok else [])
 
       if name == "inspect_ifc":
         out = await vision_tools.inspect_ifc(
@@ -1478,6 +1842,7 @@ class RoleRunner:
             root=args.get("root"),
             max_hits=int(args.get("max_hits", 35)),
         )
+        self.shared.setdefault("read_files", set()).update(extract_file_refs(out))
         return await self._maybe_offload("search", out), []
 
       if name == "mcp_call":
@@ -1525,7 +1890,7 @@ class RoleRunner:
           cap = min(cap, max(1, int(left - self.finish_margin)))
         res = await self.session.exec(
             str(args["command"]),
-            taskbridge.positive_int(args.get("timeout_sec"), 120, cap),
+            taskbridge.positive_int(args.get("timeout_sec"), 300, cap),
         )
         note = " (timed out)" if res.get("timed_out") else ""
         out = f"exit code {res['exit_code']}{note}\n{res['output'] or '(no output)'}"
@@ -1534,6 +1899,18 @@ class RoleRunner:
       if name == "read_file":
         full = self._resolve_path(str(args["path"]))
         data = await self.session.read_file(full)
+        is_img = (
+            data.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF8"))
+            or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+        )
+        if is_img and ENABLE_VISION:
+          vis_ok = bool(self.shared.get("vision_supported", True))
+          text, imgs = await vision_tools.inspect_image(
+              self.session,
+              path=full,
+              ocr=not vis_ok,
+          )
+          return clip(text), (imgs if vis_ok else [])
         if b"\0" in data[:8192]:
           ext = posixpath.splitext(full)[1].lower()
           hint = {
@@ -1549,8 +1926,32 @@ class RoleRunner:
               ".jpeg": "Use inspect_image to inspect it visually.",
           }.get(ext, "Inspect it via bash (python3, unzip -l, etc.).")
           return f"{full} is a binary file ({len(data)} bytes). {hint}", []
-        text = data.decode("utf-8", "replace") or "(empty file)"
-        return await self._maybe_offload("read", text), []
+        raw_text = data.decode("utf-8", "replace")
+        if not raw_text:
+          return "(empty file)", []
+        lines = raw_text.splitlines()
+        has_paging = ("offset" in args and args["offset"] is not None) or (
+            "limit" in args and args["limit"] is not None
+        )
+        if has_paging or len(lines) > 300:
+          start = taskbridge.positive_int(args.get("offset"), 1)
+          lim = taskbridge.positive_int(args.get("limit"), 1200)
+          if start > len(lines):
+            return (
+                f"{full} has {len(lines)} line(s); offset {start} is past the end",
+                [],
+            )
+          shown = lines[start - 1 : start - 1 + lim]
+          body = "\n".join(
+              f"{ln:5d}\t{line}" for ln, line in enumerate(shown, start)
+          )
+          footer = (
+              f"\n[lines {start}-{start + len(shown) - 1} of {len(lines)}]"
+              if len(shown) < len(lines) or start > 1
+              else ""
+          )
+          return clip(body + footer), []
+        return await self._maybe_offload("read", raw_text), []
 
       if name == "write_file":
         if self.read_only:
@@ -1584,6 +1985,107 @@ class RoleRunner:
       return f"error: {exc}", []
     except (AttributeError, KeyError, TypeError, ValueError, RuntimeError) as exc:
       return f"error: {type(exc).__name__}: {exc}", []
+
+  async def _run_delegate_subagents(self, args: dict[str, Any]) -> str:
+    """Executes 1-4 isolated read-only engineering specialist sub-agents in parallel."""
+    if self.role != "worker" or self.read_only or not self.subagent_tools:
+      return "error: delegate_subagents is available only to the primary worker"
+    if self.subagent_batches_used >= MAX_SUBAGENT_BATCHES:
+      return (
+          f"error: maximum sub-agent batches ({MAX_SUBAGENT_BATCHES}) already"
+          " used; inspect remaining files directly."
+      )
+    left = self.session.time_left()
+    if left is not None and left < self.finish_margin + 240:
+      return (
+          "error: insufficient time remaining for sub-agents; finish deliverables directly."
+      )
+    raw_tasks = args.get("tasks")
+    if not isinstance(raw_tasks, list) or not raw_tasks:
+      return "error: `tasks` must be a non-empty list of 1 to 4 specialist objects"
+
+    tasks = [t for t in raw_tasks if isinstance(t, dict) and t.get("goal")][:4]
+    if not tasks:
+      return "error: each item in `tasks` must include a non-empty `goal`"
+
+    self.subagent_batches_used += 1
+    batch_sem = asyncio.Semaphore(3)
+    sub_sys = prompts.SUBAGENT_SYSTEM.format(
+        workdir=self.session.workdir,
+        mcp=self.mcp_prompt_section,
+    )
+
+    async def _run_one(idx: int, spec: dict[str, Any]) -> tuple[str, str, set[str]]:
+      sname = str(spec.get("name") or f"Specialist-{idx + 1}")[:64]
+      sgoal = str(spec.get("goal") or "").strip()
+      spaths = [str(p) for p in (spec.get("paths") or []) if p]
+      sturns = min(14, max(3, int(spec.get("max_turns") or 10)))
+      sub_shared: dict[str, Any] = {
+          "phase": "DISCOVERY",
+          "read_files": set(),
+          "vision_supported": self.shared.get("vision_supported", True),
+      }
+      sub_runner = RoleRunner(
+          role="subagent",
+          session=self.session,
+          tracker=self.tracker,
+          tools=list(self.subagent_tools or []),
+          mcp_map=self.mcp,
+          shared_state=sub_shared,
+          finish_margin=self.finish_margin,
+          read_only=True,
+          max_parallel_tools=2,
+      )
+      paths_md = (
+          "\nAssigned Paths / Files:\n" + "\n".join(f"- `{p}`" for p in spaths)
+          if spaths
+          else ""
+      )
+      uprompt = (
+          f"## Specialist Role: {sname}\n"
+          f"## Assigned Goal\n{sgoal}"
+          f"{paths_md}\n\n"
+          f"You have at most {sturns} tool turns. Inspect the primary files"
+          " thoroughly (batching parallel reads) and return a dense, verbatim-cited"
+          " structured report."
+      )
+      sub_runner.start(sub_sys, uprompt)
+      async with batch_sem:
+        cur_left = self.session.time_left()
+        sub_reserve = (
+            self.finish_margin
+            if cur_left is None
+            else max(
+                self.finish_margin + 90.0,
+                cur_left - min(420.0, max(120.0, cur_left * 0.25)),
+            )
+        )
+        ans = await sub_runner.run_until_answer(
+            reserve=sub_reserve,
+            update_final=False,
+            max_turns=sturns,
+            stage_phase="subagent",
+        )
+      # Propagate any vision fallback discovered by sub-agent
+      if not sub_shared.get("vision_supported", True):
+        self.shared["vision_supported"] = False
+      return sname, (ans or "(sub-agent returned empty report)").strip(), set(sub_shared.get("read_files") or set())
+
+    await self.session.log(
+        f"subagents: launching {len(tasks)} parallel specialist(s) (batch {self.subagent_batches_used}/{MAX_SUBAGENT_BATCHES})"
+    )
+    results = await asyncio.gather(*(_run_one(i, t) for i, t in enumerate(tasks)))
+    out_blocks = [
+        f"## Parallel Specialist Sub-Agent Reports ({len(results)} completed)"
+    ]
+    merged_reads = self.shared.setdefault("read_files", set())
+    for sname, report, sreads in results:
+      merged_reads.update(sreads)
+      if self.mg is not None:
+        for rf in sreads:
+          self.mg._mark_doc_read(str(rf))
+      out_blocks.append(f"### [{sname}]\n{clip(report, 9000)}")
+    return "\n\n".join(out_blocks)
 
   def _find_mcp(self, query: str) -> str:
     words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
@@ -1694,12 +2196,20 @@ class RoleRunner:
       await self.session.log(f"context: summary failed ({str(exc)[:200]})")
       text = ""
     if not text and force and self.prompt_tokens > self.compact_at():
-      # Deterministic fallback handoff from live contract so wedged 300k+ contexts
-      # always shrink safely even during transient API hiccups.
+      # Deterministic fallback handoff from live Memory Graph + contract so wedged
+      # 300k+ contexts always shrink safely without losing engineering state.
       c_str = json.dumps(self.shared.get("contract") or {}, indent=2, ensure_ascii=False)
-      text = f"Contract state preserved across compaction:\n```json\n{c_str}\n```"
+      mg_fb = (self.mg.render_compaction_snapshot() + "\n\n") if self.mg is not None else ""
+      text = f"{mg_fb}Contract state preserved across compaction:\n```json\n{c_str}\n```"
     if not text:
       return bool(pruned_imgs or cuts)
+    handoff_user = (
+        "Continue seamlessly from the handoff notes and complete all required deliverables."
+    )
+    if self.pg is not None:
+      handoff_user += f"\n\n[{self.pg.compaction_anchor()}]"
+    if self.mg is not None:
+      handoff_user += f"\n\n{self.mg.render_compaction_snapshot()}"
     self.messages = (
         self.messages[:2]
         + [
@@ -1709,11 +2219,12 @@ class RoleRunner:
             },
             {
                 "role": "user",
-                "content": "Continue seamlessly from the handoff notes and complete all required deliverables.",
+                "content": handoff_user,
             },
         ]
         + self.messages[cut:]
     )
+    self._just_compacted = True
     await self.session.log(f"context: replaced {cut - 2} messages with handoff notes")
     self.prompt_tokens = self.estimate_prompt_tokens()
     return True
@@ -1944,7 +2455,8 @@ class PLEApexHarness:
         "phase": "DISCOVERY",
         "contract": {},
         "mcp_calls": [],
-        "vision_supported": ENABLE_VISION,
+        "read_files": set(),
+        "vision_supported": default_vision_supported(MODEL),
     }
 
   async def _connect_mcp(self) -> None:
@@ -1983,7 +2495,12 @@ class PLEApexHarness:
         }
         for name, (_, t) in self.mcp_map.items()
     ]
-    base_count = len(CORE_TOOLS) + (len(VISION_AND_OFFICE_TOOLS) if ENABLE_VISION else 0) + 1
+    base_count = (
+        len(CORE_TOOLS)
+        + (len(VISION_AND_OFFICE_TOOLS) if ENABLE_VISION else 0)
+        + (1 if ENABLE_SUBAGENTS else 0)
+        + 1
+    )
     if (
         len(json.dumps(functions)) <= DIRECT_MCP_CHARS
         and base_count + len(functions) <= MAX_TOOLS
@@ -2058,15 +2575,42 @@ class PLEApexHarness:
       )
 
     # Assemble toolsets
-    worker_tools = list(CORE_TOOLS) + [CONTRACT_TOOL]
-    if ENABLE_VISION:
-      worker_tools += VISION_AND_OFFICE_TOOLS
-    worker_tools += self.mcp_tools_extra
-
     verifier_tools = [CORE_TOOLS[0], CORE_TOOLS[1]]  # bash + read_file
     if ENABLE_VISION:
       verifier_tools += VISION_AND_OFFICE_TOOLS
     verifier_tools += self.mcp_tools_extra
+
+    worker_tools = list(CORE_TOOLS) + [CONTRACT_TOOL]
+    if ENABLE_SUBAGENTS:
+      worker_tools.append(SUBAGENT_TOOL)
+    if ENABLE_VISION:
+      worker_tools += VISION_AND_OFFICE_TOOLS
+    worker_tools += self.mcp_tools_extra
+
+    # Initialize optional Cache-Preserving Dual-Graph runtime (PG + Memory Graph)
+    pg: procedural_graph.ProceduralGraphRuntime | None = None
+    if ENABLE_PROCEDURAL_GRAPH:
+      has_obj = bool(
+          re.search(
+              r"\b(?:minimi[sz]e|optimi[sz]e|lowest\s+cost|cheapest|shortest|least\s+(?:cost|weight|material)|most\s+efficient)\b",
+              self.session.instruction,
+              re.I,
+          )
+      )
+      pg = procedural_graph.ProceduralGraphRuntime(
+          has_mcp=bool(self.mcp_map),
+          has_objective=has_obj,
+          total_files=total_files,
+      )
+    mg: memory_graph.EngineeringMemoryGraph | None = None
+    if ENABLE_MEMORY_GRAPH:
+      mg = memory_graph.EngineeringMemoryGraph(
+          expected_deliverables=audit_tools.extract_expected_deliverables(
+              self.session.instruction
+          ),
+          silent=MG_SILENT,
+      )
+      mg.ingest_recon(recon_md)
 
     # Start Worker conversation
     worker = RoleRunner(
@@ -2078,6 +2622,10 @@ class PLEApexHarness:
         shared_state=self.shared_state,
         finish_margin=finish_margin,
         read_only=False,
+        pg=pg,
+        mg=mg,
+        subagent_tools=verifier_tools,
+        mcp_prompt_section=self.mcp_prompt_section,
     )
     worker_sys = prompts.WORKER_SYSTEM.format(
         workdir=self.session.workdir,
@@ -2087,6 +2635,8 @@ class PLEApexHarness:
     user_turn = self.session.instruction
     if recon_md:
       user_turn += f"\n\n{recon_md}"
+    if pg is not None:
+      user_turn += f"\n\n{pg.format_topology_brief()}"
     worker.start(worker_sys, user_turn)
 
     # Reserve ~20% of task time for verification/fixes on long tasks
@@ -2115,7 +2665,9 @@ class PLEApexHarness:
     prior_verdict = ""
     last_audit_md = ""
     if is_nontrivial and (ENABLE_AUDIT_GATE or ENABLE_VERIFIER):
-      for round_idx in range(max(1, MAX_VERIFY_ROUNDS)):
+      round_idx = 0
+      max_rounds = max(1, MAX_VERIFY_ROUNDS)
+      while round_idx < max_rounds:
         audit_ok, changed_files, audit_md = True, [], ""
         if ENABLE_AUDIT_GATE:
           for audit_try in range(2):
@@ -2124,6 +2676,7 @@ class PLEApexHarness:
                     self.session,
                     baseline_ts,
                     self.shared_state.get("mcp_calls", []),
+                    read_files=self.shared_state.get("read_files"),
                 )
             )
             last_audit_md = audit_md or last_audit_md
@@ -2131,6 +2684,9 @@ class PLEApexHarness:
                 f"audit round {round_idx + 1}.{audit_try + 1}: ok={audit_ok}"
                 + ("" if audit_ok else f" | {audit_md.splitlines()[-1][:300]}")
             )
+            pg_audit_note = pg.on_audit_result(audit_ok, audit_md) if pg is not None else ""
+            if mg is not None:
+              mg.on_audit_result(audit_ok, changed_files, audit_md)
             if audit_ok:
               if changed_files:
                 if await audit_tools.snapshot_deliverables(self.session, changed_files):
@@ -2140,10 +2696,14 @@ class PLEApexHarness:
             if left is not None and left < finish_margin + 120:
               break
             self.shared_state["phase"] = "FIX"
+            audit_try_before = worker.tool_call_count
             worker.append_user(
                 "The automated deterministic deliverable integrity gate FAILED"
-                f" before final verification:\n\n{audit_md}\n\nFix EVERY failed"
-                " check immediately (make sure all required deliverables are"
+                f" before final verification:\n\n{audit_md}"
+                + (f"\n\n{pg_audit_note}" if pg_audit_note else "")
+                + "\n\nKeep internal reasoning brief (<5 sentences) and IMMEDIATELY"
+                " execute `bash` / Python tools to fix EVERY failed"
+                " check (make sure all required deliverables are"
                 " written at the exact requested paths, 3D IFC models have ZERO"
                 " hard clashes, Excel formulas are recalculated with zero errors,"
                 " and ZIP/IFC/DOCX archives are valid), then reply with your"
@@ -2158,6 +2718,8 @@ class PLEApexHarness:
                 )
                 or summary
             )
+            if worker.tool_call_count == audit_try_before:
+              break
           if not audit_ok and has_clean_snapshot:
             restored = await audit_tools.restore_deliverables(self.session)
             await self.session.log(
@@ -2208,8 +2770,9 @@ class PLEApexHarness:
             # Worker produced zero tool calls even after forced compaction; stop cleanly.
             await self.session.log("audit recovery produced 0 tool calls; stopping to avoid wasted tokens")
             break
+          round_idx += 1
           continue
-        min_ver_time = 300 if round_idx == 0 else 540
+        min_ver_time = 300 if round_idx == 0 else (540 if round_idx == 1 else 600)
         if left is not None and left < finish_margin + min_ver_time:
           break
 
@@ -2239,10 +2802,12 @@ class PLEApexHarness:
               " remaining high-risk gates not completed in the previous round:\n"
               f"{clip(prior_verdict, 6000)}"
           )
+        mg_ver_brief = f"\n\n{mg.render_verifier_brief()}" if mg is not None else ""
         ver_prompt = (
             f"## Original Task Prompt\n{self.session.instruction}\n\n"
             f"{recon_md}\n\n"
-            f"{audit_md}\n\n"
+            f"{audit_md}"
+            f"{mg_ver_brief}\n\n"
             f"## Engineer's Recorded Contract\n```json\n{contract_str}\n```\n\n"
             f"## Engineer's Final Summary\n{summary}"
             f"{prior_block}"
@@ -2257,7 +2822,7 @@ class PLEApexHarness:
         ver_turns = (
             VERIFIER_MAX_TURNS
             if round_idx == 0
-            else min(14, VERIFIER_MAX_TURNS)
+            else (min(18, VERIFIER_MAX_TURNS) if round_idx == 1 else min(12, VERIFIER_MAX_TURNS))
         )
         verdict = await verifier.run_until_answer(
             reserve=ver_reserve, update_final=False, max_turns=ver_turns
@@ -2266,33 +2831,50 @@ class PLEApexHarness:
 
         verdict_clean = verdict.strip()
         prior_verdict = verdict_clean
-        upper_v = verdict_clean.upper()
-        has_major = ("[CRITICAL" in upper_v) or ("[OPTIMIZATION" in upper_v)
-        passed = (
-            not verdict_clean
-            or "VERDICT: PASS" in upper_v
-            or verdict_clean.strip("*_. \r\n\t").upper() == "PASS"
-            or ("FIX_REQUIRED" in upper_v and not has_major)
-        )
-        if passed:
+        if not verdict_clean:
+          await self.session.log(
+              f"verifier round {round_idx + 1}: empty verdict after finish rescue; ending verification cleanly"
+          )
           break
+        if is_verdict_pass(verdict_clean):
+          if pg is not None:
+            pg.on_verifier_round(round_idx, passed=True)
+          break
+        if pg is not None:
+          pg.on_verifier_round(round_idx, passed=False)
+        # If the final scheduled verification round caught a confirmed [CRITICAL G=0]
+        # defect and ample time remains, unlock 1 fast confirmation round after the fix.
+        if (
+            round_idx + 1 == max_rounds
+            and max_rounds < MAX_VERIFY_ROUNDS + 1
+            and verdict_has_critical(verdict_clean)
+            and (left is None or left >= finish_margin + 600)
+        ):
+          max_rounds += 1
+          await self.session.log(
+              f"verifier round {round_idx + 1}: confirmed [CRITICAL G=0] — unlocking confirmation round {max_rounds}"
+          )
 
         left = self.session.time_left()
         if left is not None and left < finish_margin + 180:
           break
         self.shared_state["phase"] = "FIX"
+        fix_before_tools = worker.tool_call_count
         worker.append_user(
             "An independent Principal Engineer audited your deliverables and"
-            f" returned:\n\n{verdict_clean}\n\nVerify each item against the"
-            " primary source files; resolve every confirmed `[CRITICAL G=0]`"
-            " defect and high-impact `[OPTIMIZATION O']` opportunity (do not"
-            " break already-verified constraints if a reviewer item rests on a"
-            " misreading). Re-run your checks and regenerate final deliverables"
-            " (including repackaging any ZIP archive and recalculating any"
-            " Excel formulas!), then reply with a clean, authoritative final"
-            " engineering summary of the delivered files, MCP actions, and"
-            " verified key numbers with units (do not include internal reviewer"
-            " tags such as `FIX_REQUIRED`)."
+            f" returned:\n\n{verdict_clean}\n\nYou MUST execute `bash` / Python"
+            " tools to verify each item against the primary source files on disk"
+            " (NEVER reply with prose-only rationalizations without checking/updating"
+            " on disk!). Resolve every confirmed `[CRITICAL G=0]` defect and"
+            " high-impact `[OPTIMIZATION O']` opportunity (do not break"
+            " already-verified constraints if a reviewer item rests on a"
+            " misreading, and NEVER weaken assertions in `verify_constraints.py`!)."
+            " Re-run your SSOT generator + `verify_constraints.py` and regenerate"
+            " ALL final deliverables (including repackaging any ZIP archive and"
+            " recalculating any Excel formulas via LibreOffice!), then reply with"
+            " a clean, authoritative final engineering summary of the delivered"
+            " files, MCP actions, and verified key numbers with units (do not"
+            " include internal reviewer tags such as `FIX_REQUIRED`)."
         )
         summary = (
             await worker.run_until_answer(
@@ -2303,12 +2885,38 @@ class PLEApexHarness:
             )
             or summary
         )
+        if (
+            worker.tool_call_count == fix_before_tools
+            and verdict_has_critical(verdict_clean)
+            and (self.session.time_left() or 9999) > finish_margin + 150
+        ):
+          await self.session.log(
+              f"fix round {round_idx + 1}: worker emitted 0 tool calls on [CRITICAL G=0]; nudging tool execution"
+          )
+          worker.append_user(
+              "WARNING: You replied with ZERO tool calls despite `[CRITICAL G=0]`"
+              " findings above! Execute `bash` / Python tools right now to inspect"
+              " the primary files and actual deliverables on disk, fix every"
+              " confirmed defect in your SSOT generator, re-run"
+              " `verify_constraints.py`, and rebuild ALL final deliverables before"
+              " emitting your clean final summary."
+          )
+          summary = (
+              await worker.run_until_answer(
+                  reserve=finish_margin,
+                  update_final=True,
+                  max_turns=min(25, FIX_MAX_TURNS),
+                  stage_phase="fix",
+              )
+              or summary
+          )
         # Final quick deterministic integrity check after worker fixes
         if ENABLE_AUDIT_GATE:
           post_ok, post_changed, post_md = await audit_tools.run_deterministic_audit(
               self.session,
               baseline_ts,
               self.shared_state.get("mcp_calls", []),
+              read_files=self.shared_state.get("read_files"),
           )
           await self.session.log(
               f"post-fix audit round {round_idx + 1}: ok={post_ok}"
@@ -2320,20 +2928,25 @@ class PLEApexHarness:
           elif not post_ok and (self.session.time_left() or 9999) > finish_margin + 120:
             worker.append_user(
                 "Post-fix deterministic deliverable check FAILED:\n\n"
-                f"{post_md}\n\nRepair immediately and reply with your clean final summary."
+                f"{post_md}\n\nRepair immediately (re-run your generator so ZIP/files"
+                " are fresh and all Excel formulas are cached!) and reply with your clean final summary."
             )
             summary = (
                 await worker.run_until_answer(
-                    reserve=finish_margin, update_final=True, max_turns=15
+                    reserve=finish_margin, update_final=True, max_turns=15, stage_phase="fix"
                 )
                 or summary
             )
-            final_ok, _, _ = await audit_tools.run_deterministic_audit(
+            final_ok, final_changed, _ = await audit_tools.run_deterministic_audit(
                 self.session,
                 baseline_ts,
                 self.shared_state.get("mcp_calls", []),
+                read_files=self.shared_state.get("read_files"),
             )
-            if not final_ok and has_clean_snapshot:
+            if final_ok and final_changed:
+              if await audit_tools.snapshot_deliverables(self.session, final_changed):
+                has_clean_snapshot = True
+            elif not final_ok and has_clean_snapshot:
               restored = await audit_tools.restore_deliverables(self.session)
               await self.session.log(
                   f"ratchet: restored {restored} clean deliverable file(s) after post-fix regression"
@@ -2343,6 +2956,7 @@ class PLEApexHarness:
             await self.session.log(
                 f"ratchet: restored {restored} clean deliverable file(s) before exit"
             )
+        round_idx += 1
 
     final_text = (summary or self.session.final_message or "").strip()
     if not final_text:
@@ -2362,6 +2976,14 @@ class PLEApexHarness:
           f"## Recorded Engineering Contract\n```json\n{contract_fb}\n```"
       )
     self.session.final_message = final_text
+    if pg is not None:
+      pg_line = pg.trace_summary()
+      await self.session.log(pg_line)
+      print(pg_line, file=sys.stderr, flush=True)
+    if mg is not None:
+      mg_line = mg.trace_summary()
+      await self.session.log(mg_line)
+      print(mg_line, file=sys.stderr, flush=True)
     await self.session.log(self.tracker.summary_line())
     print(self.tracker.summary_line(), file=sys.stderr, flush=True)
     return final_text

@@ -13,6 +13,7 @@ container and pulling the compact PNG back.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import collections
 import email
@@ -33,6 +34,94 @@ import taskbridge
 
 MAX_IMAGE_DIM = 1600
 MAX_PAGES_PER_CALL = 4
+_OCR_ENGINE: Any = False  # lazy singleton: False=uninitialized, None=unavailable
+_OCR_CACHE: dict[tuple[str, int, str], str] = {}
+
+
+def _get_ocr_engine() -> Any:
+  """Lazily initializes offline RapidOCR inside `/opt/harness/venv` (zero network)."""
+  global _OCR_ENGINE
+  if _OCR_ENGINE is not False:
+    return _OCR_ENGINE
+  try:
+    from rapidocr_onnxruntime import RapidOCR  # type: ignore
+    _OCR_ENGINE = RapidOCR()
+  except Exception:
+    _OCR_ENGINE = None
+  return _OCR_ENGINE
+
+
+def _ocr_pil_sync(img: Image.Image) -> str:
+  """Runs offline OCR on a PIL image and reconstructs reading-order lines."""
+  engine = _get_ocr_engine()
+  if engine is None:
+    return ""
+  try:
+    import numpy as np  # type: ignore
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    if max(w, h) > 2200:
+      scale = 2200.0 / float(max(w, h))
+      rgb = rgb.resize(
+          (max(1, int(w * scale)), max(1, int(h * scale))),
+          Image.Resampling.LANCZOS,
+      )
+    arr = np.asarray(rgb)
+    result, _ = engine(arr)
+    if not result:
+      return ""
+    items: list[tuple[float, float, float, str]] = []
+    for entry in result:
+      if not entry or len(entry) < 2:
+        continue
+      box, txt = entry[0], str(entry[1] or "").strip()
+      if not txt:
+        continue
+      try:
+        ys = [float(pt[1]) for pt in box]
+        xs = [float(pt[0]) for pt in box]
+        yc = sum(ys) / len(ys)
+        bh = max(8.0, max(ys) - min(ys))
+        xl = min(xs)
+      except Exception:
+        yc, bh, xl = 0.0, 14.0, 0.0
+      items.append((yc, xl, bh, txt))
+    if not items:
+      return ""
+    items.sort(key=lambda t: (t[0], t[1]))
+    lines_out: list[str] = []
+    cur_line: list[tuple[float, str]] = []
+    cur_y = items[0][0]
+    cur_tol = items[0][2] * 0.55
+    for yc, xl, bh, txt in items:
+      if cur_line and abs(yc - cur_y) > max(cur_tol, bh * 0.55):
+        cur_line.sort(key=lambda p: p[0])
+        lines_out.append("  ".join(p[1] for p in cur_line))
+        cur_line = [(xl, txt)]
+        cur_y = yc
+        cur_tol = bh * 0.55
+      else:
+        cur_line.append((xl, txt))
+    if cur_line:
+      cur_line.sort(key=lambda p: p[0])
+      lines_out.append("  ".join(p[1] for p in cur_line))
+    return "\n".join(lines_out)
+  except Exception:
+    return ""
+
+
+async def ocr_pil_image(
+    img: Image.Image, *, cache_key: tuple[str, int, str] | None = None
+) -> str:
+  """Async wrapper around `_ocr_pil_sync` with bounded in-memory caching."""
+  if cache_key is not None and cache_key in _OCR_CACHE:
+    return _OCR_CACHE[cache_key]
+  txt = await asyncio.to_thread(_ocr_pil_sync, img)
+  if cache_key is not None:
+    if len(_OCR_CACHE) >= 256:
+      _OCR_CACHE.pop(next(iter(_OCR_CACHE)), None)
+    _OCR_CACHE[cache_key] = txt
+  return txt
 EXCEL_ERRORS = frozenset({
     "#REF!",
     "#DIV/0!",
@@ -225,10 +314,18 @@ print(json.dumps({"total_pages": total, "rendered": rendered}))
           int(crop_box[2] * w),
           int(crop_box[3] * h),
       ))
+    ocr_txt = await ocr_pil_image(
+        img, cache_key=(path, int(item["page"]), str(crop_box or "full"))
+    )
     url, rw, rh = _encode_pil_png(img)
     label = f"{path} p.{item['page']}" + (f" crop={crop_box}" if crop_box else "")
     images.append({"label": label, "data_url": url})
     notes.append(f"- Rendered page {item['page']} ({rw}x{rh}px)")
+    if ocr_txt:
+      notes.append(
+          "[OCR Text]:\n"
+          + (ocr_txt[:3500] + "\n[... OCR text clipped ...]" if len(ocr_txt) > 3500 else ocr_txt)
+      )
   return "\n".join(notes), images
 
 
@@ -240,6 +337,7 @@ async def inspect_pdf_pages(
     crop: list[float] | None = None,
     include_text: bool = True,
     grid: bool | None = None,
+    ocr: bool = False,
 ) -> tuple[str, list[dict[str, str]]]:
   """Renders PDF pages (with optional zoom crop & [0..1] coordinate grid) and extracts text."""
   full_path = _resolve(session, path)
@@ -288,10 +386,12 @@ async def inspect_pdf_pages(
           rect.x0 + crop_box[2] * rect.width,
           rect.y0 + crop_box[3] * rect.height,
       )
-    pix = page.get_pixmap(dpi=dpi, clip=clip_rect, alpha=False)
-    img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-    if show_grid:
-      img = _overlay_coord_grid(img)
+    txt = (page.get_text("text", clip=clip_rect) or "").strip() if include_text else ""
+    need_ocr = bool(ocr) or (include_text and len(txt) < 40)
+    render_dpi = max(dpi, 180) if need_ocr else dpi
+    pix = page.get_pixmap(dpi=render_dpi, clip=clip_rect, alpha=False)
+    raw_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+    img = _overlay_coord_grid(raw_img) if show_grid else raw_img
     url, rw, rh = _encode_pil_png(img)
     label = f"{full_path} p.{idx + 1}/{total_pages}" + (
         f" crop={list(crop_box)}" if crop_box else ""
@@ -300,14 +400,24 @@ async def inspect_pdf_pages(
     notes.append(
         f"\n### Page {idx + 1} ({rect.width:.0f}x{rect.height:.0f} pt -> image {rw}x{rh} px)"
     )
-    if include_text:
-      txt = (page.get_text("text", clip=clip_rect) or "").strip()
-      if txt:
-        if len(txt) > 3500:
-          txt = txt[:3500] + "\n[... page text clipped ...]"
-        notes.append(txt)
+    if include_text or ocr:
+      if not need_ocr:
+        shown_txt = txt[:3500] + "\n[... page text clipped ...]" if len(txt) > 3500 else txt
+        notes.append(shown_txt)
       else:
-        notes.append("(no embedded text layer; inspect attached rendered image)")
+        ocr_txt = await ocr_pil_image(
+            raw_img, cache_key=(full_path, idx + 1, str(crop_box or "full"))
+        )
+        if txt and ocr_txt:
+          comb = f"{txt}\n[OCR Text]:\n{ocr_txt}"
+          notes.append(comb[:4000] + ("\n[... OCR text clipped ...]" if len(comb) > 4000 else ""))
+        elif ocr_txt:
+          shown_ocr = ocr_txt[:4000] + "\n[... OCR text clipped ...]" if len(ocr_txt) > 4000 else ocr_txt
+          notes.append(f"[OCR Text (scanned/image-only page)]:\n{shown_ocr}")
+        elif txt:
+          notes.append(txt)
+        else:
+          notes.append("(no embedded text layer; inspect attached rendered image)")
   doc.close()
   notes.append(
       "\n[Visual frame(s) attached below."
@@ -326,27 +436,27 @@ async def inspect_image(
     path: str,
     crop: list[float] | None = None,
     grid: bool | None = None,
+    ocr: bool = False,
 ) -> tuple[str, list[dict[str, str]]]:
-  """Loads a PNG/JPEG/TIFF/WEBP image from the task container (optionally cropped/gridded)."""
+  """Loads a PNG/JPEG/TIFF/WEBP image from the task container (optionally cropped/gridded/OCRed)."""
   full_path = _resolve(session, path)
   crop_box = _validate_crop(crop)
   show_grid = bool(grid)
   raw = await session.read_file(full_path)
   try:
-    img = Image.open(io.BytesIO(raw))
-    orig_w, orig_h = img.size
+    raw_img = Image.open(io.BytesIO(raw))
+    orig_w, orig_h = raw_img.size
   except Exception as exc:
     return f"error: cannot decode image {full_path}: {exc}", []
 
   if crop_box:
-    img = img.crop((
+    raw_img = raw_img.crop((
         int(crop_box[0] * orig_w),
         int(crop_box[1] * orig_h),
         int(crop_box[2] * orig_w),
         int(crop_box[3] * orig_h),
     ))
-  if show_grid:
-    img = _overlay_coord_grid(img)
+  img = _overlay_coord_grid(raw_img) if show_grid else raw_img
   url, rw, rh = _encode_pil_png(img)
   label = f"{full_path}" + (f" crop={list(crop_box)}" if crop_box else "")
   note = (
@@ -354,6 +464,13 @@ async def inspect_image(
       + (f", crop={list(crop_box)}" if crop_box else (", [0..1] coord grid overlaid" if show_grid else ""))
       + "). Visual frame attached below."
   )
+  if ocr:
+    ocr_txt = await ocr_pil_image(
+        raw_img, cache_key=(full_path, 0, str(crop_box or "full"))
+    )
+    if ocr_txt:
+      shown_ocr = ocr_txt[:3500] + "\n[... OCR text clipped ...]" if len(ocr_txt) > 3500 else ocr_txt
+      note += f"\n\n[OCR Text]:\n{shown_ocr}"
   return note, [{"label": label, "data_url": url}]
 
 
@@ -863,9 +980,51 @@ async def search_documents(
   except ValueError:
     return f"error: unparseable search output: {raw[:500]}"
 
-  hits = data.get("hits") or []
+  hits = list(data.get("hits") or [])
   trunc = int(data.get("truncated_count") or 0)
-  scanned_pdfs = data.get("scanned_pdfs") or []
+  scanned_pdfs = list(data.get("scanned_pdfs") or [])
+
+  # Serve-side cached offline OCR search over scanned/image-only PDFs (<=10MB, up to 6 pages)
+  if scanned_pdfs and _get_ocr_engine() is not None:
+    try:
+      pat_re = re.compile(query, re.I)
+    except re.error:
+      pat_re = None
+    if pat_re is not None:
+      still_unsearched: list[str] = []
+      for sp_entry in scanned_pdfs[:12]:
+        sp_path = sp_entry.split(" (", 1)[0].strip()
+        try:
+          rres = await session.read_result(sp_path)
+          if not rres.get("ok") or rres.get("truncated"):
+            still_unsearched.append(sp_entry)
+            continue
+          pdoc = fitz.open(stream=base64.b64decode(rres["content_b64"]), filetype="pdf")
+          n_pg = len(pdoc)
+          f_hits = 0
+          for pidx in range(min(n_pg, 6)):
+            pix = pdoc[pidx].get_pixmap(dpi=160, alpha=False)
+            pimg = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            otxt = await ocr_pil_image(pimg, cache_key=(sp_path, pidx + 1, "full"))
+            if otxt and f_hits < 2:
+              m = pat_re.search(otxt)
+              if m:
+                s = max(0, m.start() - 90)
+                e = min(len(otxt), m.end() + 140)
+                snip = otxt[s:e].replace("\n", " ").strip()
+                if len(hits) < max_hits:
+                  hits.append({"path": sp_path, "loc": f"p.{pidx + 1}/{n_pg} [OCR]", "snippet": snip})
+                else:
+                  trunc += 1
+                f_hits += 1
+          pdoc.close()
+          if n_pg > 6:
+            still_unsearched.append(f"{sp_path} (pages 7-{n_pg})")
+        except Exception:
+          still_unsearched.append(sp_entry)
+      still_unsearched.extend(scanned_pdfs[12:])
+      scanned_pdfs = still_unsearched
+
   lines = [
       f"Document search for `{query}` under `{search_root}`: {len(hits)} shown"
       + (f" (+{trunc} more truncated; refine query)" if trunc else "")

@@ -1,0 +1,307 @@
+{
+  "schema_version": "pg-apex-1.0",
+  "graph_version": 2,
+  "description": "Domain-agnostic Procedural Graph (procedure, relation, procedure) for autonomous physical engineering execution (adapted from Google Research arXiv:2609.09153 with zero-token state localization, strict write-only detection, low-noise <=5-card budget, and append-only KV-cache preservation).",
+  "nodes": [
+    {
+      "id": "DISCOVERY_CORPUS",
+      "phase": "DISCOVERY",
+      "title": "Active Corpus & Evidence Discovery",
+      "goal": "Read 100% of active non-superseded project files, drawings, specs, and connected MCP firm apps before locking design assumptions.",
+      "exit_criteria": [
+        "All active non-superseded source files indexed or inspected",
+        "Superseded revisions and addenda explicitly reconciled",
+        "All connected MCP apps (mail bodies, wiki, cloud files, issue tracker, SQL) checked"
+      ]
+    },
+    {
+      "id": "MCP_RECON_AND_SYNC",
+      "phase": "DISCOVERY",
+      "title": "MCP Firm-App Investigation & Persistence",
+      "goal": "Inspect full message bodies, comments, attachments, and database rows across connected MCP apps, and verify every required write/reply/ticket persists cleanly.",
+      "exit_criteria": [
+        "Full bodies and comments read (not just list headers)",
+        "Every state-mutating MCP call verified via read-back"
+      ]
+    },
+    {
+      "id": "CONTRACT_LOCK",
+      "phase": "DESIGN",
+      "title": "Engineering Contract & Constraint Ledger",
+      "goal": "Lock exact deliverable paths, governing revisions, atomic hard constraints (G=1), and optimization objective (O') via update_contract and /tmp/ple_work/constraints.json.",
+      "exit_criteria": [
+        "update_contract recorded with exact deliverable paths and G=1 limits",
+        "Running /tmp/ple_work/corpus_index.md maintained on 6+ file corpora"
+      ]
+    },
+    {
+      "id": "SOLVE_COMPUTE",
+      "phase": "COMPUTE",
+      "title": "Quantitative Modeling & Executable Constraint Verification",
+      "goal": "Perform all engineering physics/math/cost calculations in Python with explicit units, build single-source-of-truth model.json, and write executable /tmp/ple_work/verify_constraints.py.",
+      "exit_criteria": [
+        "All quantities computed programmatically with unit annotations",
+        "Every component, circuit, load case, and item individually checked (not averages)",
+        "verify_constraints.py passes 100% against primary inputs"
+      ]
+    },
+    {
+      "id": "BUILD_SPREADSHEET",
+      "phase": "DELIVER",
+      "title": "Spreadsheet & Compliance Register Generation",
+      "goal": "Generate clean, formula-cached .xlsx workbooks and atomic compliance/constraint registers with exact cross-file numeric equality.",
+      "exit_criteria": [
+        "Zero uncached formula cells (recalculated via LibreOffice headless)",
+        "Zero Excel error tokens (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!)",
+        "Register rows satisfy 1-doc-per-row, exact clause verification, and any row number cap"
+      ]
+    },
+    {
+      "id": "BUILD_IFC_3D",
+      "phase": "DELIVER",
+      "title": "3D BIM/IFC Geometry & Spatial Coordination",
+      "goal": "Generate valid IFC4 geometry with exact entity classes/PredefinedTypes, zero solid-to-solid overlaps (>2 mm), flush 0 mm butt-joints, and full code/drawing clearance compliance.",
+      "exit_criteria": [
+        "inspect_ifc reports zero hard clashes across structure, equipment, supports, and MEP",
+        "End-to-end connectivity and Z-elevation datum bands verified"
+      ]
+    },
+    {
+      "id": "DRAFT_MEMO_OR_SPECS",
+      "phase": "DELIVER",
+      "title": "Authoritative Engineering Memo, Specs & Correspondence",
+      "goal": "Produce complete Two-Part engineering deliverables (.docx/.pdf/.md) with full metadata, per-item quantitative reconciliation, rejected/superseded comparison, counter-factual bounds, and explicit negative scope.",
+      "exit_criteria": [
+        "Every sub-question directly answered with primary-source evidence",
+        "Zero residual template errors, prohibited clauses, or internal self-contradictions",
+        "Sufficient technical depth (tables, sensitivity bounds, remediation ownership)"
+      ]
+    },
+    {
+      "id": "STAGE_PACKAGE",
+      "phase": "DELIVER",
+      "title": "SSOT Deliverable Staging & Archive Packaging",
+      "goal": "Emit complete v1 deliverables early at exact requested target paths and regenerate/repackage all archive members from the single source of truth after any change.",
+      "exit_criteria": [
+        "Every required target path exists and is non-empty on disk",
+        "ZIP archive rebuilt cleanly with zero stale members or OS junk (__MACOSX)"
+      ]
+    },
+    {
+      "id": "AUDIT_GATE",
+      "phase": "AUDIT",
+      "title": "Deterministic G=1 Integrity & Coverage Gate",
+      "goal": "Pass all automated deterministic checks (target paths, corpus coverage, Excel formula cache, ZIP freshness, IFC geometry, JSON/DXF/PDF/DOCX integrity).",
+      "exit_criteria": [
+        "Zero deterministic audit gate failures",
+        "Clean ratchet snapshot locked"
+      ]
+    },
+    {
+      "id": "OPTIMIZE_O_PRIME",
+      "phase": "OPTIMIZE",
+      "title": "Feasible Optimization Headroom (O') & Margin-Cliff Guard",
+      "goal": "Once G=1 is secured, inspect slack vs binding constraints to eliminate >5-10% avoidable waste (cost, length, material, schedule) without pushing governing hard ratios onto a cliff (>95-97%).",
+      "exit_criteria": [
+        "Binding vs non-binding constraints audited",
+        "Optimized design re-verified through verify_constraints.py and SSOT repackaged"
+      ]
+    },
+    {
+      "id": "RED_TEAM_VERIFY",
+      "phase": "AUDIT",
+      "title": "Independent Red-Team Verification & Targeted Repair",
+      "goal": "Audit deliverables independently across all 5 gates, verify confirmed [CRITICAL G=0] and material [OPTIMIZATION O'] defects against primary sources, repair via SSOT, and preserve verified invariants.",
+      "exit_criteria": [
+        "Confirmed critical defects resolved without regressing verified constraints",
+        "All deliverables regenerated and re-audited cleanly"
+      ]
+    },
+    {
+      "id": "RECOVERY_REANCHOR",
+      "phase": "COMPUTE",
+      "title": "Post-Compaction / Loop Recovery Re-Anchor",
+      "goal": "Prevent objective drift or repetitive tool loops after context compaction or repeated errors by re-anchoring on recorded contract, corpus index, and disk state.",
+      "exit_criteria": [
+        "Live contract and /tmp/ple_work state re-verified",
+        "Broken loop replaced with direct diagnostic or concrete build action"
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "id": "e_disc_to_contract",
+      "source": "DISCOVERY_CORPUS",
+      "relation": "precedes",
+      "target": "CONTRACT_LOCK",
+      "condition": "discovery_mature",
+      "priority": 90,
+      "cooldown_turns": 999,
+      "origin": "evolved",
+      "status": "active",
+      "pitfall": "Starting computation before locking an explicit contract causes forgotten deliverable paths, missed revisions, and unverified constraints.",
+      "guidance": "Before heavy computation, call `update_contract` with exact deliverable paths, governing revisions, hard constraints (G=1), and optimization objective (O'), and save a concise `/tmp/ple_work/corpus_index.md` if 6+ active files exist."
+    },
+    {
+      "id": "e_disc_to_mcp",
+      "source": "DISCOVERY_CORPUS",
+      "relation": "requires_check",
+      "target": "MCP_RECON_AND_SYNC",
+      "condition": "mcp_present_unread",
+      "priority": 95,
+      "cooldown_turns": 999,
+      "origin": "evolved",
+      "status": "active",
+      "pitfall": "Reading only Phase 0 MCP list headers misses governing directives, attachments, holds, and policy exceptions buried inside email bodies, wiki pages, work-package comments, or SQL tables.",
+      "guidance": "Inspect full message bodies, work-package comments, wiki SOPs, cloud files, and SQL tables across connected MCP apps before finalizing your engineering conclusions."
+    },
+    {
+      "id": "e_compute_to_early_stage",
+      "source": "SOLVE_COMPUTE",
+      "relation": "precedes",
+      "target": "STAGE_PACKAGE",
+      "condition": "late_compute_no_deliverable",
+      "priority": 98,
+      "cooldown_turns": 999,
+      "origin": "evolved",
+      "status": "active",
+      "pitfall": "Spending 30+ turns solely in `/tmp/ple_work/` without emitting a complete v1 deliverable at the exact target path risks hitting turn/time limits with zero gradable output (G=0).",
+      "guidance": "Materialize a complete, compliant v1 deliverable at its exact target path NOW via a single-source-of-truth generator and run `/tmp/ple_work/verify_constraints.py` against the actual on-disk deliverable before iterating further."
+    },
+    {
+      "id": "e_compute_math_guard",
+      "source": "SOLVE_COMPUTE",
+      "relation": "requires_check",
+      "target": "AUDIT_GATE",
+      "condition": "wrote_solver_script",
+      "priority": 75,
+      "cooldown_turns": 999,
+      "origin": "evolved",
+      "status": "disabled",
+      "pitfall": "Silent sign/aggregation bugs (e.g., summing magnitudes instead of signed vector components, missing multi-conductor/phase multipliers, or mixed unit conversions) pass casual inspection but flip G=0.",
+      "guidance": "Assert signed equilibrium/conservation, unit consistency, phase/conductor multipliers, and per-item worst-case checks (not averages) inside `/tmp/ple_work/verify_constraints.py`."
+    },
+    {
+      "id": "e_xlsx_recalc_and_register",
+      "source": "BUILD_SPREADSHEET",
+      "relation": "requires_check",
+      "target": "AUDIT_GATE",
+      "condition": "touched_xlsx",
+      "priority": 96,
+      "cooldown_turns": 999,
+      "origin": "evolved",
+      "status": "active",
+      "pitfall": "Python-generated `.xlsx` files leave formula cells uncached (reading as None/0), duplicate conflicting entity rows, or break compliance-register rules (multiple docs in one row or exceeding row numeric-token caps).",
+      "guidance": "Recalculate every generated `.xlsx` via LibreOffice headless (`libreoffice --headless --convert-to xlsx`), verify zero formula errors/uncached cells with `inspect_spreadsheet`, check row uniqueness/consistency, and if writing a compliance register validate 1-doc-per-row, exact clause match, and any row number cap."
+    },
+    {
+      "id": "e_ifc_clash_and_topology",
+      "source": "BUILD_IFC_3D",
+      "relation": "requires_check",
+      "target": "AUDIT_GATE",
+      "condition": "touched_ifc",
+      "priority": 97,
+      "cooldown_turns": 999,
+      "origin": "evolved",
+      "status": "active",
+      "pitfall": "Unchecked IFC edits frequently introduce >2 mm solid overlaps against structure/supports/fittings, wrong IFC4 classes/PredefinedTypes, or disconnected floating segments that immediately set G=0.",
+      "guidance": "Run `inspect_ifc` immediately on the written `.ifc` to verify exact IFC4 classes/PredefinedTypes, ZERO >2 mm solid clashes (with flush 0 mm butt-joints maintaining connectivity), and required spatial clearance envelopes."
+    },
+    {
+      "id": "e_memo_depth_and_contradiction",
+      "source": "DRAFT_MEMO_OR_SPECS",
+      "relation": "requires_check",
+      "target": "AUDIT_GATE",
+      "condition": "touched_doc",
+      "priority": 92,
+      "cooldown_turns": 999,
+      "origin": "evolved",
+      "status": "active",
+      "pitfall": "Edited specs and technical memos commonly retain prohibited/superseded template clauses, omit quantitative reconciliation or counter-factual sensitivity bounds, or contradict raw measured/computed numbers.",
+      "guidance": "Programmatically verify your `.docx`/`.md`/`.pdf` against: (1) zero residual prohibited/superseded template clauses, (2) exact numeric equality with your computed tables and raw source data, (3) full Two-Part depth (metadata, per-item reconciliation, governing vs rejected values, sensitivity/feasibility bounds, negative scope), and (4) any verbatim-copying or authority-citation rule."
+    },
+    {
+      "id": "e_mcp_readback_verify",
+      "source": "MCP_RECON_AND_SYNC",
+      "relation": "requires_check",
+      "target": "AUDIT_GATE",
+      "condition": "mcp_mutated_unverified",
+      "priority": 96,
+      "cooldown_turns": 999,
+      "origin": "evolved",
+      "status": "active",
+      "pitfall": "Prose responses or emails frequently claim a work package, calendar event, or reply was created with dates/IDs that differ from (or failed to persist in) the live MCP backend.",
+      "guidance": "Read back your newly created/updated MCP records (sent mail, work packages, cloud uploads) and verify every date, deadline, assignee, ID, and number matches your written deliverables 100%."
+    },
+    {
+      "id": "e_zip_ssot_freshness",
+      "source": "STAGE_PACKAGE",
+      "relation": "requires_check",
+      "target": "AUDIT_GATE",
+      "condition": "touched_zip_or_multifile",
+      "priority": 94,
+      "cooldown_turns": 999,
+      "origin": "evolved",
+      "status": "active",
+      "pitfall": "Editing one calculation or table without re-running the full SSOT generator leaves stale files inside `submission.zip` or cross-file mismatches across `.xlsx`/`.csv`/`.json`/`.md`/`.dxf`.",
+      "guidance": "Re-run your single-source-of-truth generator, rebuild the final archive cleanly (zero `__MACOSX` junk), unzip to a temp check directory, and run `/tmp/ple_work/verify_constraints.py` directly on the unzipped final deliverables."
+    },
+    {
+      "id": "e_audit_to_optimize",
+      "source": "AUDIT_GATE",
+      "relation": "optimizes_from",
+      "target": "OPTIMIZE_O_PRIME",
+      "condition": "feasible_optimize_headroom",
+      "priority": 85,
+      "cooldown_turns": 25,
+      "origin": "seed",
+      "status": "active",
+      "pitfall": "Stopping at the first overly conservative feasible solution wastes >10% on the O' objective (e.g., unused capacity caps or arbitrary non-code hold times), whereas over-tightening pushes governing D/C > 0.975 onto a G=0 cliff.",
+      "guidance": "Inspect binding vs non-binding constraints to remove avoidable >5-10% cost/material/schedule waste (without inventing non-code conservatism), while keeping governing hard ratios safely within 95-97% of limits, then re-run SSOT + `verify_constraints.py`."
+    },
+    {
+      "id": "e_compaction_reanchor",
+      "source": "RECOVERY_REANCHOR",
+      "relation": "fallback_to",
+      "target": "SOLVE_COMPUTE",
+      "condition": "just_compacted",
+      "priority": 99,
+      "cooldown_turns": 1,
+      "origin": "seed",
+      "status": "active",
+      "pitfall": "Immediately after context compaction, long-horizon agents frequently forget exact deliverable paths, active governing revisions, or already-written `/tmp/ple_work/` artifacts and repeat completed work.",
+      "guidance": "Context was just compacted: immediately anchor on your recorded contract and on-disk `/tmp/ple_work/` files (do not re-read already-indexed inputs from scratch) and proceed directly to completing and verifying the target deliverables."
+    },
+    {
+      "id": "e_loop_breaker",
+      "source": "RECOVERY_REANCHOR",
+      "relation": "fallback_to",
+      "target": "SOLVE_COMPUTE",
+      "condition": "repetitive_loop_detected",
+      "priority": 99,
+      "cooldown_turns": 45,
+      "origin": "evolved",
+      "status": "active",
+      "pitfall": "Repeating the same failing tool call or re-inspecting already-read files burns turns and token budget without advancing toward G=1.",
+      "guidance": "Repetitive tool/error loop detected: stop retrying the same call pattern, diagnose the root cause (schema/path/data) in one focused Python inspection or `mcp_find`, and pivot to an alternative verified path."
+    }
+  ],
+  "negative_constraints": [
+    {
+      "id": "nc_no_per_turn_llm_guidance",
+      "reason": "Calling a separate Guidance LLM on every turn inflates cost and breaks prefix cache; use zero-token deterministic localization + append-only transition cards instead."
+    },
+    {
+      "id": "nc_no_system_prompt_mutation",
+      "reason": "Never mutate the system prompt or earlier message history during inference, as doing so invalidates 90-99% KV prefix caching."
+    },
+    {
+      "id": "nc_no_weaken_assertions",
+      "reason": "Never bypass, comment out, or relax assertions in verify_constraints.py when a check fails; always repair the underlying design or generator."
+    },
+    {
+      "id": "nc_v1_rejected_high_frequency_guidance_spam",
+      "reason": "Empirical A/B rejection (deepseek-v20-hard6 0.300 -> deepseek-v21-pg-hard3 0.250, -0.050): firing 25-27 mid-stream PG cards/task and treating read-only ifcopenshell/openpyxl scripts as deliverable writes distracted the solver despite preserving 97-98% KV cache. Evolved v2 enforces strict write-only verb detection, once-per-task edge cooldowns, and a hard <=5 cards/task ceiling."
+    }
+  ]
+}

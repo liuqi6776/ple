@@ -133,7 +133,7 @@ class ParetoTracker:
   def __init__(self, model_name: str, policy: str | None = None):
     self.model_name = model_name
     self.policy = (
-        policy or os.environ.get("EFFORT_POLICY", "adaptive")
+        policy or os.environ.get("EFFORT_POLICY", "peak")
     ).strip().lower()
     self.override_effort = os.environ.get("REASONING_EFFORT", "").strip().lower()
     self.in_price, self.out_price, self.cache_price = pricing_for(model_name)
@@ -187,13 +187,16 @@ class ParetoTracker:
     """Selects `reasoning_effort` (`low` / `medium` / `high` / `max`).
 
     Policies:
-      - `high` / `max`: always use the model's maximum effort (ablation baseline).
+      - `peak` / `high` / `max`: consistent peak reasoning effort across turns
+        (`high` on Gemini 4 / DeepSeek-Flash, `max` on Claude / GLM / GPT-6 /
+        DeepSeek-V4), stepping down only on final non-verifier summary wrap-up
+        so there is zero mid-conversation effort thrashing.
       - `medium`: always use medium effort.
       - `low`: always use low effort.
       - `adaptive`: allocate maximum reasoning to Turn 1 planning, core
         engineering design/computation/optimization, visual drawing analysis,
         and independent adversarial verification; drop to `medium`/`low` on
-        routine read-only I/O gathering and final summary wrap-up.
+        routine administrative tool calls and final summary wrap-up.
     """
     high = max_effort_label(self.model_name)
     if self.override_effort:
@@ -202,66 +205,43 @@ class ParetoTracker:
       return ""
     if self.policy in ("high", "max"):
       return high
+    if self.policy == "peak":
+      if wrapping_up and role not in ("verifier", "subagent"):
+        return self.normalize_effort("medium", prefer_high=False)
+      return high
     if self.policy in ("medium", "low"):
       return self.normalize_effort(self.policy, prefer_high=(self.policy == "medium"))
 
     # Adaptive Pareto scheduling
     if wrapping_up and role != "verifier":
       return self.normalize_effort("medium", prefer_high=False)
-    if role == "verifier":
-      # Independent G=1 auditor uses peak reasoning on Turn 0 triage,
-      # medium on pure file/MCP read lookups (saving ~50% cost on MCP worlds),
-      # and high on independent math/code/verdict synthesis (including wrap-up).
+    if role in ("verifier", "subagent"):
       if wrapping_up:
-        return "high"
+        return high
       if turn_index == 0:
         return high
       if has_new_images:
-        return "high"
+        return high
       if last_tool_names and all(
           t in LOW_EFFORT_TOOLS or t == "mcp_call" for t in last_tool_names
       ):
         return self.normalize_effort("medium", prefer_high=False)
-      return "high"
+      return high
 
-    # Worker role: reserve peak `max` effort for Turn 0 planning and confirmed
-    # `FIX` phases; keep pure read I/O at `low` (crucial for Gemini 4 thinking-
-    # token cost control), use `medium` for repeated visual-only scans and early
-    # discovery, and allocate `high` to active coding/computation/synthesis so
-    # models that skip `update_contract` are never starved at low effort.
     if turn_index == 0:
       return high
     phase_up = (phase or "").upper()
     is_pure_read_io = bool(last_tool_names) and all(
         t in LOW_EFFORT_TOOLS for t in last_tool_names
     )
-    is_visual_only = bool(last_tool_names) and all(
-        t in VISUAL_TOOLS for t in last_tool_names
-    )
-    is_write_code = any(t in ("write_file", "edit_file") for t in last_tool_names)
-    is_active_eng = is_write_code or ("bash" in last_tool_names)
 
     if has_new_images:
-      # Visual drawing inspection & symbol counting are high-precision tasks;
-      # always keep active multimodal turns at `high` effort.
-      return "high"
+      return high
 
-    if phase_up == "FIX":
+    if phase_up in ("FIX", "DESIGN", "COMPUTE", "OPTIMIZE", "DISCOVERY", "DELIVER", "AUDIT"):
       if is_pure_read_io:
         return "low"
       return high
-    if phase_up in ("DESIGN", "COMPUTE", "OPTIMIZE"):
-      if is_pure_read_io:
-        return "low"
-      return "high"
-    if phase_up == "DISCOVERY":
-      if is_pure_read_io:
-        return "low"
-      return "high"
-    if phase_up in ("DELIVER", "AUDIT"):
-      if is_pure_read_io:
-        return "low"
-      return "high"
     return high
 
   def summary_line(self) -> str:

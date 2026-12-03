@@ -51,15 +51,17 @@ def extract_expected_deliverables(instruction: str) -> list[str]:
   return found[:10]
 
 AUDIT_SCRIPT = r"""
-import csv, io, json, os, py_compile, re, shutil, sys, tempfile, zipfile
+import csv, glob, io, json, os, py_compile, re, shutil, sys, tempfile, xml.etree.ElementTree as ET, zipfile
 
 cfg = json.loads(sys.argv[1])
 fallback_ts = int(cfg.get("baseline_ts") or 0)
 candidate_roots = cfg.get("roots") or []
 expected_paths = cfg.get("expected_paths") or []
+read_tokens = set(str(x).lower() for x in (cfg.get("read_files") or []) if x)
 
 baseline = {}
 baseline_ts = fallback_ts
+active_corpus = []
 snap_path = "/tmp/ple_baseline_snapshot.json"
 if os.path.isfile(snap_path):
     try:
@@ -67,6 +69,7 @@ if os.path.isfile(snap_path):
             sdata = json.load(sf)
         baseline = sdata.get("snapshot") or {}
         baseline_ts = int(sdata.get("ts") or fallback_ts)
+        active_corpus = sdata.get("active_corpus") or []
     except Exception:
         pass
 
@@ -314,11 +317,33 @@ def _audit_xlsx(source, label):
     wb_v.close()
     if formula_errs:
         errs.append(f"EXCEL FORMULA ERRORS in {label}: {', '.join(formula_errs[:12])}")
-    if uncached > 0 and has_libreoffice:
-        errs.append(f"EXCEL UNCACHED FORMULAS in {label}: {uncached} formula cell(s) have None cached values (recalculate via LibreOffice headless!)")
+    if uncached > 0:
+        hint = (
+            "recalculate via `libreoffice --headless --convert-to xlsx` so cached values populate!"
+            if has_libreoffice
+            else "write evaluated numeric values or recalculate workbook so `data_only=True` never reads None!"
+        )
+        errs.append(f"EXCEL UNCACHED FORMULAS in {label}: {uncached} formula cell(s) have None cached values ({hint})")
     extra_r = (" | " + "; ".join(reg_notes)) if reg_notes else ""
     note = f"{os.path.basename(label)}(sheets={len(sheets)},formulas={formula_cnt},errs={len(formula_errs)},unc={uncached}{extra_r})"
     return note, errs
+
+
+def _audit_docx_bytes(raw_bytes, label, multi_doc=False):
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as dzf:
+            if "word/document.xml" not in dzf.namelist():
+                return "", [f"INVALID DOCX {label} (missing word/document.xml)"]
+            xml_bytes = dzf.read("word/document.xml")
+        root_el = ET.fromstring(xml_bytes)
+        w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        texts = [el.text for el in root_el.iter(f"{w_ns}t") if el.text]
+        words = len(" ".join(texts).split())
+        tables = sum(1 for _ in root_el.iter(f"{w_ns}tbl"))
+        warn = ",WARN_thin_memo" if (multi_doc and words < 2200) else ""
+        return f"{os.path.basename(label)}(docx:{words}w,{tables}tbl{warn})", []
+    except Exception as exc:
+        return "", [f"INVALID DOCX {label}: {exc}"]
 
 
 def _audit_dxf(raw_bytes, label):
@@ -482,14 +507,10 @@ for item in changed[:80]:
                             if mnote:
                                 member_notes.append(mnote)
                         elif mext == ".docx":
-                            try:
-                                with zipfile.ZipFile(io.BytesIO(raw_b), "r") as dzf:
-                                    if "word/document.xml" not in dzf.namelist():
-                                        issues.append(f"INVALID DOCX IN ZIP {mlabel} (missing word/document.xml)")
-                                    else:
-                                        member_notes.append(f"{info.filename}(docx:ok)")
-                            except Exception as exc:
-                                issues.append(f"INVALID DOCX IN ZIP {mlabel}: {exc}")
+                            dnote, derrs = _audit_docx_bytes(raw_b, mlabel, multi_doc=False)
+                            issues.extend(derrs)
+                            if dnote:
+                                member_notes.append(dnote)
                         elif mext == ".ifc":
                             tdir = tempfile.mkdtemp(prefix="ple_audit_zip_ifc_")
                             try:
@@ -624,19 +645,89 @@ for item in changed[:80]:
 
     elif ext == ".docx":
         try:
-            with zipfile.ZipFile(p, "r") as zf:
-                if "word/document.xml" not in zf.namelist():
-                    issues.append(f"INVALID DOCX (missing word/document.xml): {p}")
-                else:
-                    details.append(f"DOCX `{p}` ({sz}B): archive OK")
+            with open(p, "rb") as fh:
+                raw_b = fh.read()
+            dnote, derrs = _audit_docx_bytes(raw_b, p, multi_doc=(len(active_corpus) >= 5))
+            issues.extend(derrs)
+            if dnote:
+                details.append(f"DOCX `{p}` ({sz}B): {dnote}")
         except Exception as exc:
             issues.append(f"INVALID DOCX {p}: {exc}")
+
+# Stale deliverable detection: flag if a generator/builder script in /tmp/ple_work/
+# was modified AFTER the primary deliverable file without re-running it.
+READONLY_SCRIPT_PAT = re.compile(r"(audit|verify|check|inspect|scan|test|parse|extract|explore|read)", re.I)
+WRITE_SCRIPT_PAT = re.compile(r"(ZipFile|zipfile|\.save\(|to_csv|to_excel|Document\(|ifcopenshell|ezdxf\.new|submission\.zip|write_text|open\([^)]*['\"]w)", re.I)
+gen_scripts = []
+ple_work_files = []
+if os.path.isdir("/tmp/ple_work"):
+    for sp in sorted(glob.glob("/tmp/ple_work/*.py")):
+        ple_work_files.append(os.path.basename(sp))
+        try:
+            st = os.stat(sp)
+            if st.st_mtime < baseline_ts:
+                continue
+            bn = os.path.basename(sp)
+            src_head = open(sp, "r", encoding="utf-8", errors="ignore").read(40000)
+            # Also harvest any corpus filenames referenced inside worker's Python scripts!
+            for tok in re.findall(r"[\w\-. ()]+\.(?:pdf|docx|doc|xlsx|xlsm|xls|csv|dxf|eml|md|txt|json|ifc|sec)", src_head, re.I):
+                read_tokens.add(tok.strip().lower())
+            if not READONLY_SCRIPT_PAT.search(bn) and WRITE_SCRIPT_PAT.search(src_head):
+                gen_scripts.append((sp, st.st_mtime, bn))
+        except Exception:
+            pass
+
+deliverable_exts = {".zip", ".xlsx", ".xlsm", ".docx", ".pdf", ".ifc", ".dxf"}
+primary_delivs = [
+    item for item in changed
+    if os.path.splitext(item["path"])[1].lower() in deliverable_exts
+    and "/.apps_data/" not in item["path"]
+    and "/.helpers_cache/" not in item["path"]
+]
+if primary_delivs and gen_scripts:
+    newest_deliv_mtime = 0.0
+    newest_deliv_path = ""
+    for item in primary_delivs:
+        try:
+            mt = os.stat(item["path"]).st_mtime
+            if mt > newest_deliv_mtime:
+                newest_deliv_mtime = mt
+                newest_deliv_path = item["path"]
+        except OSError:
+            pass
+    if newest_deliv_mtime > 0:
+        stale_hits = [
+            f"{bn} (+{int(mt - newest_deliv_mtime)}s newer)"
+            for _, mt, bn in gen_scripts
+            if mt > newest_deliv_mtime + 5.0
+        ]
+        if stale_hits:
+            issues.append(
+                f"STALE DELIVERABLE `{newest_deliv_path}`: generator script(s) {', '.join(stale_hits[:5])} were modified AFTER the deliverable was last written — re-run generator and repackage!"
+            )
+
+# Corpus coverage audit: identify active project source files never read/referenced.
+unread_corpus = []
+if active_corpus:
+    for cpath in active_corpus:
+        clow = cpath.lower()
+        cbase = os.path.basename(clow)
+        if clow in read_tokens or cbase in read_tokens:
+            continue
+        # Also allow substring match for truncated/quoted basenames
+        if any(cbase in rt for rt in read_tokens if len(rt) >= 6):
+            continue
+        unread_corpus.append(cpath)
 
 print(json.dumps({
     "changed_count": len(changed),
     "changed": changed[:80],
     "issues": issues,
     "details": details,
+    "active_corpus_count": len(active_corpus),
+    "unread_corpus": unread_corpus[:25],
+    "unread_corpus_count": len(unread_corpus),
+    "ple_work_scripts": ple_work_files[:20],
 }, ensure_ascii=False))
 """
 
@@ -645,6 +736,7 @@ async def run_deterministic_audit(
     session: taskbridge.Session,
     baseline_ts: int,
     mcp_actions_taken: list[str],
+    read_files: list[str] | set[str] | None = None,
 ) -> tuple[bool, list[dict[str, Any]], str]:
   """Audits all created/modified files in task container without modifying them.
 
@@ -661,6 +753,7 @@ async def run_deterministic_audit(
       "baseline_ts": baseline_ts,
       "roots": roots,
       "expected_paths": expected_paths,
+      "read_files": sorted(set(read_files or []))[:400],
   })
   wrapped = (
       "import sys\n"
@@ -715,6 +808,22 @@ async def run_deterministic_audit(
     lines.append("- **Format Checks**:")
     for d in details[:30]:
       lines.append(f"  - {d}")
+  active_cnt = int(data.get("active_corpus_count") or 0)
+  unread_list = data.get("unread_corpus") or []
+  unread_cnt = int(data.get("unread_corpus_count") or 0)
+  if active_cnt > 0 and read_files is not None:
+    covered = max(0, active_cnt - unread_cnt)
+    lines.append(
+        f"- **Active Corpus Coverage**: `{covered}/{active_cnt}` active project files read/referenced"
+    )
+    if unread_list:
+      lines.append(
+          f"  - **UNREAD ACTIVE SOURCE FILES ({unread_cnt} — check for missed constraints, addenda, RFIs, or deadlines!)**: "
+          + ", ".join(f"`{u}`" for u in unread_list[:15])
+      )
+  pw_scripts = data.get("ple_work_scripts") or []
+  if pw_scripts:
+    lines.append(f"- **Worker Scripts (`/tmp/ple_work/`)**: {', '.join(f'`{s}`' for s in pw_scripts[:12])}")
   if issues:
     lines.append("- **FAILED INTEGRITY CHECKS (MUST FIX)**:")
     for iss in issues:
