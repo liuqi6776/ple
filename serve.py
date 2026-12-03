@@ -154,12 +154,36 @@ def extract_file_refs(text: str) -> set[str]:
   return out
 
 
+_ACTIVE_CRITICAL_LINE_RE = re.compile(
+    r"(?:^|\n)\s*(?:[-*•]|\d+[.)])\s*(?:\*\*|`)*\[CRITICAL\b",
+    re.I,
+)
+
+
+def _first_nonempty_verdict_line(verdict_text: str) -> str:
+  for ln in (verdict_text or "").splitlines():
+    s = ln.strip().strip("*_`#> ")
+    if s:
+      return s.upper()
+  return ""
+
+
 def is_verdict_pass(verdict_text: str) -> bool:
-  """Returns True only when a non-empty verifier verdict passes without major defects."""
+  """Returns True only when a non-empty verifier verdict passes without active major defects."""
   v = (verdict_text or "").strip()
   if not v:
     return False
   up = v.upper()
+  first_ln = _first_nonempty_verdict_line(v)
+  # Crucial fix (v3.6): when Verifier's first line explicitly says `VERDICT: PASS`
+  # (and `FIX_REQUIRED` does not appear anywhere), retrospective mentions of
+  # "Prior [CRITICAL G=0] findings resolved" in the body must NOT flip PASS -> FAIL!
+  if (
+      first_ln.startswith("VERDICT: PASS")
+      and "FIX_REQUIRED" not in up
+      and not _ACTIVE_CRITICAL_LINE_RE.search(v)
+  ):
+    return True
   has_major = ("[CRITICAL" in up) or ("[OPTIMIZATION" in up)
   if has_major:
     return False
@@ -185,7 +209,9 @@ def is_verdict_pass(verdict_text: str) -> bool:
 
 
 def verdict_has_critical(verdict_text: str) -> bool:
-  """Returns True if verifier flagged a confirmed [CRITICAL G=0] defect."""
+  """Returns True if verifier flagged an active [CRITICAL G=0] defect."""
+  if is_verdict_pass(verdict_text):
+    return False
   return "[CRITICAL" in (verdict_text or "").upper()
 
 CONTEXT_FULL = re.compile(
@@ -1870,6 +1896,7 @@ class RoleRunner:
           ), []
         if not self.read_only:
           self.shared.setdefault("mcp_calls", []).append(name)
+        self.shared.setdefault("mcp_all_used", set()).add(name.lower())
         norm_args = normalize_mcp_args(t.get("inputSchema") or {}, args)
         out = await server.call(t["name"], norm_args)
         if re.search(
@@ -2027,6 +2054,7 @@ class RoleRunner:
       sub_shared: dict[str, Any] = {
           "phase": "DISCOVERY",
           "read_files": set(),
+          "mcp_all_used": set(),
           "vision_supported": self.shared.get("vision_supported", True),
       }
       sub_runner = RoleRunner(
@@ -2070,9 +2098,12 @@ class RoleRunner:
             max_turns=sturns,
             stage_phase="subagent",
         )
-      # Propagate any vision fallback discovered by sub-agent
+      # Propagate any vision fallback and MCP reads discovered by sub-agent
       if not sub_shared.get("vision_supported", True):
         self.shared["vision_supported"] = False
+      self.shared.setdefault("mcp_all_used", set()).update(
+          sub_shared.get("mcp_all_used") or set()
+      )
       return sname, (ans or "(sub-agent returned empty report)").strip(), set(sub_shared.get("read_files") or set())
 
     await self.session.log(
@@ -2321,46 +2352,48 @@ def build_readonly_mcp_args(schema: dict[str, Any]) -> dict[str, Any] | None:
           return None
     return out
 
-  if "request" in props and isinstance(props["request"], dict) and (
-      props["request"].get("type") == "object" or "properties" in props["request"]
-  ):
-    sub_schema = props["request"]
-    sub = fill_obj(
-        sub_schema.get("properties") or {},
-        list(sub_schema.get("required") or []),
-    )
-    if sub is None:
-      return None
-    return {"request": sub}
+  for wrap_k in ("request", "input"):
+    if wrap_k in props and isinstance(props[wrap_k], dict) and (
+        props[wrap_k].get("type") == "object" or "properties" in props[wrap_k]
+    ):
+      sub_schema = props[wrap_k]
+      sub = fill_obj(
+          sub_schema.get("properties") or {},
+          list(sub_schema.get("required") or []),
+      )
+      if sub is None:
+        return None
+      return {wrap_k: sub}
   return fill_obj(props, req)
 
 
 def normalize_mcp_args(
     schema: dict[str, Any], args: dict[str, Any]
 ) -> dict[str, Any]:
-  """Auto-wraps or unwraps single-key `{"request": {...}}` MCP tool arguments."""
+  """Auto-wraps or unwraps single-key `{"request": {...}}` / `{"input": {...}}` MCP tool arguments."""
   if not isinstance(schema, dict) or not isinstance(args, dict):
     return args
   props = schema.get("properties") or {}
   if not isinstance(props, dict):
     return args
   prop_keys = list(props.keys())
-  if (
-      prop_keys == ["request"]
-      and isinstance(props.get("request"), dict)
-      and (
-          props["request"].get("type") == "object"
-          or "properties" in props["request"]
-      )
-      and "request" not in args
-  ):
-    return {"request": args}
-  if (
-      "request" not in props
-      and list(args.keys()) == ["request"]
-      and isinstance(args.get("request"), dict)
-  ):
-    return args["request"]
+  for wrap_k in ("request", "input"):
+    if (
+        prop_keys == [wrap_k]
+        and isinstance(props.get(wrap_k), dict)
+        and (
+            props[wrap_k].get("type") == "object"
+            or "properties" in props[wrap_k]
+        )
+        and wrap_k not in args
+    ):
+      return {wrap_k: args}
+    if (
+        wrap_k not in props
+        and list(args.keys()) == [wrap_k]
+        and isinstance(args.get(wrap_k), dict)
+    ):
+      return args[wrap_k]
   return args
 
 
@@ -2445,6 +2478,29 @@ def select_mcp_recon_candidates(
     if len(chosen) >= max_total:
       break
   return chosen
+
+
+def find_uninspected_mcp_apps(
+    mcp_map: dict[str, tuple[Any, dict[str, Any]]],
+    used_tool_names: set[str] | list[str],
+) -> list[str]:
+  """Identifies core enterprise MCP app suites with ZERO read/query calls on multi-app worlds."""
+  if len(mcp_map) < 40:
+    return []
+  core_families = ("mail", "wiki", "nextcloud", "openproject", "mysql", "postgres", "rocketchat", "zulip")
+  present: set[str] = set()
+  for full_name, (_, t) in mcp_map.items():
+    grp = _mcp_app_group(full_name, str(t.get("name") or "")).lower()
+    for fam in core_families:
+      if fam in grp:
+        present.add(fam)
+  if len(present) < 3:
+    return []
+  used_low = {str(u).lower() for u in (used_tool_names or ())}
+  uninspected = [
+      fam for fam in sorted(present) if not any(fam in u for u in used_low)
+  ]
+  return uninspected
 
 
 class PLEApexHarness:
@@ -2694,6 +2750,22 @@ class PLEApexHarness:
             )
             if not audit_ok:
               total_audit_fails += 1
+            uninspected_mcp = (
+                find_uninspected_mcp_apps(
+                    self.mcp_map,
+                    self.shared_state.get("mcp_all_used") or set(),
+                )
+                if round_idx == 0 and audit_try == 0
+                else []
+            )
+            if uninspected_mcp:
+              mcp_warn = (
+                  "- **UNINSPECTED CONNECTED MCP APPLICATION(S) (MUST CHECK BEFORE FINALIZING)**: "
+                  f"Workspace provides live `{', '.join(uninspected_mcp)}` MCP app(s) with ZERO tool calls so far — "
+                  "critical holds, equipment drawings, SQL tables, SOPs, or correspondence frequently reside inside them!"
+              )
+              audit_md = (audit_md + "\n" + mcp_warn) if audit_md else mcp_warn
+              audit_ok = False
             last_audit_md = audit_md or last_audit_md
             await self.session.log(
                 f"audit round {round_idx + 1}.{audit_try + 1}: ok={audit_ok}"
