@@ -50,6 +50,7 @@ active_corpus = []
 superseded_files = []
 scanned_pdfs = []
 template_files = []
+brief_files = []
 seen_real = set()
 ext_counts = {}
 flagged_files = []
@@ -81,6 +82,8 @@ for root in root_paths:
             norm_fp = fpath.replace("\\", "/").lower()
             if ("/templates/" in norm_fp or "/template/" in norm_fp) and ext in (".xlsx", ".xlsm", ".json", ".dxf", ".csv") and len(template_files) < 25:
                 template_files.append(fpath)
+            if re.match(r"^(?:task|instruction[s_a-z0-9-]*|readme)\.md$", fname, re.I) and "/output/" not in norm_fp and len(brief_files) < 12:
+                brief_files.append(fpath)
             if ext in CORPUS_EXTS and "/output/" not in norm_fp and "/.helpers_cache/" not in norm_fp:
                 if SUPERSEDED_PAT.search(fpath):
                     if len(superseded_files) < 80:
@@ -262,6 +265,7 @@ print(json.dumps({
     "corpus_dirs": dict(sorted(corpus_dirs.items(), key=lambda kv: -kv[1])[:12]),
     "superseded_files": superseded_files,
     "scanned_pdfs": scanned_pdfs,
+    "brief_files": brief_files,
     "template_schemas": template_schemas,
     "flagged_files": flagged_files,
     "eml_index": eml_index,
@@ -314,6 +318,7 @@ async def run_recon(
   flagged: list[str] = data.get("flagged_files") or []
   superseded: list[str] = data.get("superseded_files") or []
   scanned_pdfs: list[str] = data.get("scanned_pdfs") or []
+  brief_files: list[str] = data.get("brief_files") or []
   corpus_dirs: dict[str, int] = data.get("corpus_dirs") or {}
   active_corpus_count: int = int(data.get("active_corpus_count") or 0)
   template_schemas: dict[str, Any] = data.get("template_schemas") or {}
@@ -345,6 +350,11 @@ async def run_recon(
     )
   if tool_hints:
     lines.append("- **Recommended Specialized Tools**: " + " ".join(tool_hints))
+  if brief_files:
+    lines.append(
+        "- **📋 Authoritative Workspace Brief(s) (READ ON TURN 1 FOR EXACT DELIVERABLE SCHEMA, HEADERS, LIVE-FORMULA & REGISTER RULES!)**: "
+        + ", ".join(f"`{bp}`" for bp in brief_files[:8])
+    )
   if eml_index:
     lines.append(
         f"- **Email Correspondence Index (`.eml`, {len(eml_index)} indexed — check latest dates/directives!)**:"

@@ -1,4 +1,4 @@
-# PLE-Apex (`v3.6`)
+# PLE-Apex (`v3.7`)
 
 **PLE-Apex** is an open-source, domain-agnostic autonomous agent harness built for the **Google — Agent Harness on Physical-Engineering's Last Exam (PLE)** competition.
 

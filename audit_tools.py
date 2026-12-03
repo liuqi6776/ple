@@ -51,7 +51,7 @@ def extract_expected_deliverables(instruction: str) -> list[str]:
   return found[:10]
 
 AUDIT_SCRIPT = r"""
-import csv, glob, io, json, os, py_compile, re, shutil, sys, tempfile, xml.etree.ElementTree as ET, zipfile
+import csv, glob, io, json, math, os, py_compile, re, shutil, sys, tempfile, xml.etree.ElementTree as ET, zipfile
 
 cfg = json.loads(sys.argv[1])
 fallback_ts = int(cfg.get("baseline_ts") or 0)
@@ -60,6 +60,8 @@ expected_paths = cfg.get("expected_paths") or []
 read_tokens = set(str(x).lower() for x in (cfg.get("read_files") or []) if x)
 has_8num_rule = bool(cfg.get("has_8num_rule", False))
 no_row_cap = bool(cfg.get("no_row_cap", False))
+require_live_formulas = bool(cfg.get("require_live_formulas", False))
+allow_uncached_formulas = bool(cfg.get("allow_uncached_formulas", False))
 
 baseline = {}
 baseline_ts = fallback_ts
@@ -98,7 +100,177 @@ for real, cand in sorted(raw_roots, key=lambda x: len(x[0])):
 
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".cache", "site-packages"}
 EXCEL_ERRORS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"}
+FATAL_PLACEHOLDERS = {"tbd", "tba", "to be determined", "to be advised", "nan", "inf", "-inf", "+inf", "xxx", "<fill in>", "<placeholder>"}
 has_libreoffice = bool(shutil.which("libreoffice") or shutil.which("soffice"))
+
+# Also check any workspace task.md for explicit 8-number, row-cap, or live-formula rules!
+for _, _rdir in roots:
+    for _dp, _dns, _fns in os.walk(_rdir):
+        _dns[:] = [d for d in _dns if d not in SKIP_DIRS and not d.startswith(".ple")]
+        for _fn in _fns:
+            if _fn.lower() == "task.md" and "/output/" not in _dp.replace("\\", "/").lower():
+                try:
+                    _tmd = open(os.path.join(_dp, _fn), "r", encoding="utf-8", errors="ignore").read(60000)
+                    if re.search(r"(?:at\s+most|more\s+than)\s+(?:eight|8)\s+numbers", _tmd, re.I):
+                        has_8num_rule = True
+                    if re.search(r"no\s+(?:required|minimum\s+or\s+maximum)\s+number\s+of.*rows", _tmd, re.I):
+                        no_row_cap = True
+                    if re.search(r"(?:must\s+be\s+(?:a\s+)?formulas?|###\s*live\s+formulas)", _tmd, re.I):
+                        require_live_formulas = True
+                    if re.search(r"(?:without\s+cached\s+values\s+is\s+acceptable|evaluates\s+the\s+formulas\s+itself)", _tmd, re.I):
+                        allow_uncached_formulas = True
+                except Exception:
+                    pass
+
+
+def _to_float(v):
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return None if (math.isnan(v) or math.isinf(v)) else float(v)
+    s = str(v).strip().replace(",", "")
+    m = re.match(r"^[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?$", s)
+    return float(s) if m else None
+
+
+def _audit_tabular_physics_and_placeholders(raw_headers, data_rows, label, check_placeholders=True):
+    t_errs = []
+    if not raw_headers or not data_rows:
+        return t_errs
+    hnorm = [re.sub(r"[^a-z0-9]+", "_", str(h or "").strip().lower()).strip("_") for h in raw_headers]
+
+    if check_placeholders:
+        bad_ph = []
+        for idx_r, row in enumerate(data_rows[:600], 2):
+            for c_i, val in enumerate(row[:len(raw_headers)]):
+                if val is None or isinstance(val, bool):
+                    continue
+                if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+                    bad_ph.append(f"R{idx_r}C{c_i+1}=NaN/Inf")
+                else:
+                    sv = str(val).strip()
+                    if sv.lower() in FATAL_PLACEHOLDERS:
+                        bad_ph.append(f"R{idx_r}C{c_i+1}=`{sv}`")
+                if len(bad_ph) >= 8:
+                    break
+            if len(bad_ph) >= 8:
+                break
+        if bad_ph:
+            t_errs.append(
+                f"FATAL PLACEHOLDER / NaN / Inf VALUE(S) in {label} ({', '.join(bad_ph[:6])}): cells reading `TBD`, `TBA`, `NaN`, `Inf`, `XXX`, or `<fill in>` can zero the entire package — replace with valid computed numbers or `NONE`/`N/A`/blank where non-applicable!"
+            )
+
+    # 1. Consecutive polyline segment continuity (`route` + `seg_no`)
+    if "route" in hnorm and "seg_no" in hnorm:
+        rt_i = hnorm.index("route")
+        sg_i = hnorm.index("seg_no")
+        id_i = hnorm.index("item_id") if "item_id" in hnorm else (hnorm.index("circuit_id") if "circuit_id" in hnorm else -1)
+        by_item = {}
+        for row in data_rows:
+            if max(rt_i, sg_i) >= len(row):
+                continue
+            sg_v = _to_float(row[sg_i])
+            rt_s = str(row[rt_i] or "").strip()
+            if sg_v is None or ";" not in rt_s:
+                continue
+            pts = []
+            for tok in rt_s.split(";"):
+                xy = [p.strip() for p in tok.strip().split(",")]
+                if len(xy) >= 2:
+                    px, py = _to_float(xy[0]), _to_float(xy[1])
+                    if px is not None and py is not None:
+                        pts.append((px, py))
+            if len(pts) >= 2:
+                ikey = str(row[id_i]).strip() if (id_i >= 0 and id_i < len(row) and row[id_i] is not None) else "route"
+                by_item.setdefault(ikey, []).append((int(round(sg_v)), pts[0], pts[-1]))
+        gaps = []
+        for ikey, segs in sorted(by_item.items()):
+            segs.sort(key=lambda x: x[0])
+            for i in range(len(segs) - 1):
+                s1, _, e1 = segs[i]
+                s2, b2, _ = segs[i + 1]
+                if s2 == s1 + 1 and math.hypot(e1[0] - b2[0], e1[1] - b2[1]) > 0.05:
+                    gaps.append(f"{ikey} seg {s1} end {e1} != seg {s2} start {b2}")
+        if gaps:
+            t_errs.append(
+                f"DISCONNECTED ROUTE POLYLINE SEGMENT GAP(S) in {label}: {'; '.join(gaps[:5])} — consecutive segments of an item MUST share exact endpoint coordinates!"
+            )
+
+    # 2. Identical `chord_force` vs `collector_force` cloning check
+    chord_c = next((i for i, h in enumerate(hnorm) if "chord" in h and "force" in h), -1)
+    coll_c = next((i for i, h in enumerate(hnorm) if "collector" in h and "force" in h), -1)
+    if chord_c >= 0 and coll_c >= 0:
+        tot_cc = same_cc = 0
+        for row in data_rows:
+            if max(chord_c, coll_c) >= len(row):
+                continue
+            v1, v2 = _to_float(row[chord_c]), _to_float(row[coll_c])
+            if v1 is not None and v2 is not None and (abs(v1) > 1e-6 or abs(v2) > 1e-6):
+                tot_cc += 1
+                if abs(v1 - v2) <= 1e-5:
+                    same_cc += 1
+        if tot_cc >= 3 and same_cc / tot_cc >= 0.75:
+            t_errs.append(
+                f"SUSPICIOUS IDENTICAL CHORD vs COLLECTOR FORCES in {label} ({same_cc}/{tot_cc} rows have `chord_force == collector_force`): perimeter chord tension (`M_max / B`) and interior frame-line collector drag force (integrated diaphragm shear minus frame reaction along the line) follow distinct mechanics — compute each independently!"
+            )
+
+    # 3. Directional `band_from` -> `band_to` outward-normal check
+    face_c = hnorm.index("face") if "face" in hnorm else -1
+    bfrom_c = next((i for i, h in enumerate(hnorm) if h.startswith("band_from")), -1)
+    bto_c = next((i for i, h in enumerate(hnorm) if h.startswith("band_to")), -1)
+    if face_c >= 0 and bfrom_c >= 0 and bto_c >= 0:
+        by_f = {}
+        for row in data_rows:
+            if max(face_c, bfrom_c, bto_c) >= len(row):
+                continue
+            fc = str(row[face_c] or "").strip().upper()[:1]
+            vf, vt = _to_float(row[bfrom_c]), _to_float(row[bto_c])
+            if fc in ("N", "S", "E", "W") and vf is not None and vt is not None and abs(vt - vf) > 1e-4:
+                by_f.setdefault(fc, []).append((vf, vt))
+        ew_sorted = ("E" in by_f and "W" in by_f and all(vt > vf for vf, vt in by_f["E"] + by_f["W"]))
+        ns_sorted = ("N" in by_f and "S" in by_f and all(vt > vf for vf, vt in by_f["N"] + by_f["S"]))
+        if ew_sorted or ns_sorted:
+            t_errs.append(
+                f"SORTED [MIN, MAX] INSTEAD OF DIRECTIONAL FACE->OUTWARD BAND COORDINATES in {label}: opposing faces (`E`/`W` or `N`/`S`) both have `band_from < band_to`! `band_from` MUST be the coordinate AT the face and `band_to` the coordinate running OUTWARDS normal to that face (so `-x` West or `-y` South outward coordinates decrease from `band_from` to `band_to`)!"
+            )
+
+    # 4. Multi-stage bypassed vs unbypassed hydraulic copy-paste check
+    stg_c = hnorm.index("stage") if "stage" in hnorm else -1
+    flw_c = next((i for i, h in enumerate(hnorm) if h in ("flow_gpm", "flow")), -1)
+    hd_c = next((i for i, h in enumerate(hnorm) if h.startswith("required_head")), -1)
+    prt_c = hnorm.index("protection") if "protection" in hnorm else -1
+    cid_c = hnorm.index("circuit_id") if "circuit_id" in hnorm else (hnorm.index("circuit") if "circuit" in hnorm else -1)
+    if stg_c >= 0 and flw_c >= 0 and hd_c >= 0 and prt_c >= 0 and cid_c >= 0:
+        flush_ref = {}
+        for row in data_rows:
+            if max(stg_c, flw_c, hd_c, prt_c, cid_c) >= len(row):
+                continue
+            stg = str(row[stg_c] or "").strip().upper()
+            prt = str(row[prt_c] or "").strip().lower()
+            flw, hd = _to_float(row[flw_c]), _to_float(row[hd_c])
+            cid = str(row[cid_c] or "").strip()
+            if stg in ("INITIAL_FLUSH", "FLUSH") and flw is not None and hd is not None:
+                if "bypass" in prt and not re.search(r"\b(?:no|without|zero)\s+bypass", prt):
+                    flush_ref[cid] = (flw, hd)
+        bad_hyd = []
+        for row in data_rows:
+            if max(stg_c, flw_c, hd_c, prt_c, cid_c) >= len(row):
+                continue
+            stg = str(row[stg_c] or "").strip().upper()
+            prt = str(row[prt_c] or "").strip().lower()
+            flw, hd = _to_float(row[flw_c]), _to_float(row[hd_c])
+            cid = str(row[cid_c] or "").strip()
+            if stg in ("PASSIVATE", "FINAL_FILL") and cid in flush_ref and flw is not None and hd is not None:
+                if "bypass" in prt and re.search(r"removed|reinstated|returned|in\s+(?:the\s+)?(?:flow\s+)?path", prt):
+                    f0, h0 = flush_ref[cid]
+                    if abs(flw - f0) < 1e-3 and abs(hd - h0) < 1e-3:
+                        bad_hyd.append(f"{cid}:{stg}(flow={flw},head={hd} identical to bypassed flush)")
+        if bad_hyd:
+            t_errs.append(
+                f"BYPASS-REMOVED HYDRAULIC CONTRADICTION in {label} ({', '.join(bad_hyd[:5])}): row text states bypass spools are removed / equipment is in the flow path, yet numeric `flow_gpm` and `required_head_ft` were copy-pasted unchanged from bypassed `INITIAL_FLUSH` — recompute the pump-system operating point with equipment pressure drops in series!"
+            )
+
+    return t_errs
 
 STRUCT_CLASSES = {
     "IfcColumn", "IfcBeam", "IfcWall", "IfcWallStandardCase", "IfcSlab",
@@ -285,6 +457,7 @@ def _audit_xlsx(source, label):
         total_pollution_rows = []
         prose_footer_rows = []
         stacked_subtable_rows = []
+        sheet_data_rows = []
         saw_blank_after_data = False
         is_freeform_sheet = (
             tpl_sh_info is None
@@ -329,6 +502,7 @@ def _audit_xlsx(source, label):
                         saw_blank_after_data = True
                     continue
                 data_row_cnt += 1
+                sheet_data_rows.append(rv)
                 c0_str = str(rv[0]).strip() if rv and rv[0] is not None else ""
                 if c0_str:
                     seen_col1_low.add(c0_str.lower())
@@ -391,6 +565,14 @@ def _audit_xlsx(source, label):
                 errs.append(
                     f"PROSE FOOTNOTE ROW IN STRUCTURED TABLE {label}::{sn} ({', '.join(prose_footer_rows[:4])}): move narrative notes to `design_basis.md` or a `NOTE` column instead of appending blank-column prose rows!"
                 )
+            errs.extend(
+                _audit_tabular_physics_and_placeholders(
+                    raw_headers,
+                    sheet_data_rows,
+                    f"{label}::{sn}",
+                    check_placeholders=(not is_freeform_sheet),
+                )
+            )
 
         if check_reg:
             if blank_doc:
@@ -422,13 +604,19 @@ def _audit_xlsx(source, label):
     wb_v.close()
     if formula_errs:
         errs.append(f"EXCEL FORMULA ERRORS in {label}: {', '.join(formula_errs[:12])}")
-    if uncached > 0:
-        hint = (
-            "recalculate via `libreoffice --headless --convert-to xlsx` so cached values populate!"
-            if has_libreoffice
-            else "write evaluated numeric values or recalculate workbook so `data_only=True` never reads None!"
+    if require_live_formulas and not is_reg_file and len(sheets) >= 3 and formula_cnt == 0:
+        errs.append(
+            f"MISSING REQUIRED LIVE EXCEL FORMULAS in {label}: task brief explicitly requires live `=` Excel formulas (e.g. `SUM`, `SUMIFS`, `IF`, markup/rate roll-ups) — write live `=` formulas referencing source cells rather than static hardcoded numbers!"
         )
-        errs.append(f"EXCEL UNCACHED FORMULAS in {label}: {uncached} formula cell(s) have None cached values ({hint})")
+    if uncached > 0:
+        if has_libreoffice:
+            errs.append(
+                f"EXCEL UNCACHED FORMULAS in {label}: {uncached} formula cell(s) have None cached values (recalculate via `libreoffice --headless --convert-to xlsx` so BOTH live formulas and cached values populate!)"
+            )
+        elif not (allow_uncached_formulas or require_live_formulas):
+            errs.append(
+                f"EXCEL UNCACHED FORMULAS in {label}: {uncached} formula cell(s) have None cached values (write evaluated numeric values or recalculate workbook so `data_only=True` never reads None!)"
+            )
     extra_r = (" | " + "; ".join(reg_notes)) if reg_notes else ""
     note = f"{os.path.basename(label)}(sheets={len(sheets)},formulas={formula_cnt},errs={len(formula_errs)},unc={uncached}{extra_r})"
     return note, errs
@@ -633,6 +821,15 @@ for item in changed[:80]:
                                     bad_w = sum(1 for r in rows[1:] if r and len(r) != ncols)
                                     if bad_w:
                                         issues.append(f"MALFORMED CSV ROW WIDTH IN ZIP {mlabel}: {bad_w} row(s) != {ncols} cols")
+                                    is_csv_reg = "register" in info.filename.lower()
+                                    issues.extend(
+                                        _audit_tabular_physics_and_placeholders(
+                                            rows[0],
+                                            rows[1:],
+                                            mlabel,
+                                            check_placeholders=(not is_csv_reg),
+                                        )
+                                    )
                                     member_notes.append(f"{info.filename}({len(rows)-1}r×{ncols}c)")
                             except Exception as exc:
                                 issues.append(f"INVALID CSV IN ZIP {mlabel}: {exc}")
@@ -912,7 +1109,13 @@ async def run_deterministic_audit(
       re.search(r"(?:at\s+most|more\s+than)\s+(?:eight|8)\s+numbers", instr_txt, re.I)
   )
   no_row_cap = bool(
-      re.search(r"no\s+required\s+number\s+of\s+rows", instr_txt, re.I)
+      re.search(r"no\s+(?:required|minimum\s+or\s+maximum)\s+number\s+of.*rows", instr_txt, re.I)
+  )
+  require_live_formulas = bool(
+      re.search(r"(?:must\s+be\s+(?:a\s+)?formulas?|###\s*live\s+formulas)", instr_txt, re.I)
+  )
+  allow_uncached_formulas = bool(
+      re.search(r"(?:without\s+cached\s+values\s+is\s+acceptable|evaluates\s+the\s+formulas\s+itself)", instr_txt, re.I)
   )
   payload = json.dumps({
       "baseline_ts": baseline_ts,
@@ -921,6 +1124,8 @@ async def run_deterministic_audit(
       "read_files": sorted(set(read_files or []))[:400],
       "has_8num_rule": has_8num_rule,
       "no_row_cap": no_row_cap,
+      "require_live_formulas": require_live_formulas,
+      "allow_uncached_formulas": allow_uncached_formulas,
   })
   wrapped = (
       "import sys\n"
