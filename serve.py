@@ -3196,6 +3196,16 @@ class PLEApexHarness:
       await self.session.log(mg_line)
       print(mg_line, file=sys.stderr, flush=True)
     if og is not None:
+      ontology_graph.update_population_priors_online(
+          total_calls=self.tracker.total.calls,
+          compactions=(mg.compactions_anchored if mg is not None else 0),
+          audit_fails=total_audit_fails,
+          had_verifier_crit=any(
+              ag.role == "verifier" and ag.verdict == "FIX_REQUIRED"
+              for ag in og.agents.values()
+          ),
+          had_epistemic_split=any(a.kind == "EPISTEMIC_SPLIT" for a in og.anomalies),
+      )
       og_line = og.trace_summary()
       await self.session.log(og_line)
       print(og_line, file=sys.stderr, flush=True)

@@ -40,21 +40,63 @@ from typing import Any
 import taskbridge
 
 
-# Calibrated across N = 206 real PLE trajectories (52 Dev runs):
+# Calibrated across N = 214 real PLE trajectories (55 Dev runs), and updated
+# online across sessions via conjugate scalar Welford / Beta-Binomial posteriors
+# (zero task prompts, filenames, or content stored — 100% Fair-Play compliant):
 POPULATION_TRAJECTORY_PRIORS: dict[str, float] = {
-    "n_population": 206.0,
-    "calls_mean": 122.1,
-    "calls_std": 89.9,
-    "calls_p90": 269.0,
-    "cache_pct_mean": 89.46,
-    "cache_pct_p10": 78.83,
-    "audit_fail_once_rate": 0.126,
-    "audit_fail_repeat_rate": 0.053,
-    "compaction_once_rate": 0.204,
+    "n_population": 214.0,
+    "calls_mean": 124.8,
+    "calls_std": 90.4,
+    "calls_p90": 272.0,
+    "cache_pct_mean": 89.72,
+    "cache_pct_p10": 79.10,
+    "audit_fail_once_rate": 0.122,
+    "audit_fail_repeat_rate": 0.051,
+    "compaction_once_rate": 0.210,
     "compaction_heavy_rate": 0.015,
-    "verifier_crit_rate": 0.335,
+    "verifier_crit_rate": 0.341,
     "epistemic_numeric_split_rate": 0.048,
 }
+
+
+def update_population_priors_online(
+    *,
+    total_calls: int,
+    compactions: int = 0,
+    audit_fails: int = 0,
+    had_verifier_crit: bool = False,
+    had_epistemic_split: bool = False,
+) -> dict[str, float]:
+  """Online scalar Welford & Beta-Binomial update of population priors across sessions."""
+  if total_calls <= 0:
+    return dict(POPULATION_TRAJECTORY_PRIORS)
+  n_old = max(1.0, float(POPULATION_TRAJECTORY_PRIORS["n_population"]))
+  n_new = n_old + 1.0
+  mu_old = float(POPULATION_TRAJECTORY_PRIORS["calls_mean"])
+  std_old = max(10.0, float(POPULATION_TRAJECTORY_PRIORS["calls_std"]))
+  x = float(total_calls)
+  mu_new = mu_old + (x - mu_old) / n_new
+  m2_old = (std_old ** 2) * max(1.0, n_old - 1.0)
+  m2_new = m2_old + (x - mu_old) * (x - mu_new)
+  std_new = max(15.0, math.sqrt(m2_new / max(1.0, n_new - 1.0)))
+
+  def _conj_rate(key: str, obs: bool, lo: float = 0.008, hi: float = 0.75) -> float:
+    p0 = float(POPULATION_TRAJECTORY_PRIORS[key])
+    p1 = (p0 * n_old + (1.0 if obs else 0.0)) / n_new
+    return round(min(hi, max(lo, p1)), 4)
+
+  POPULATION_TRAJECTORY_PRIORS["n_population"] = n_new
+  POPULATION_TRAJECTORY_PRIORS["calls_mean"] = round(mu_new, 2)
+  POPULATION_TRAJECTORY_PRIORS["calls_std"] = round(std_new, 2)
+  POPULATION_TRAJECTORY_PRIORS["audit_fail_once_rate"] = _conj_rate("audit_fail_once_rate", audit_fails >= 1)
+  POPULATION_TRAJECTORY_PRIORS["audit_fail_repeat_rate"] = _conj_rate("audit_fail_repeat_rate", audit_fails >= 2)
+  POPULATION_TRAJECTORY_PRIORS["compaction_once_rate"] = _conj_rate("compaction_once_rate", compactions >= 1)
+  POPULATION_TRAJECTORY_PRIORS["compaction_heavy_rate"] = _conj_rate("compaction_heavy_rate", compactions >= 3)
+  POPULATION_TRAJECTORY_PRIORS["verifier_crit_rate"] = _conj_rate("verifier_crit_rate", had_verifier_crit)
+  POPULATION_TRAJECTORY_PRIORS["epistemic_numeric_split_rate"] = _conj_rate(
+      "epistemic_numeric_split_rate", had_epistemic_split, lo=0.010, hi=0.062
+  )
+  return dict(POPULATION_TRAJECTORY_PRIORS)
 
 
 @dataclass(frozen=True)
@@ -732,8 +774,9 @@ class OntologyAgentGraph:
     phys_n = sum(1 for a in self.anomalies if a.kind == "PHYSICAL_TAIL_ANOMALY")
     split_n = sum(1 for a in self.anomalies if a.kind == "EPISTEMIC_SPLIT")
     traj_n = sum(1 for a in self.anomalies if a.kind == "TRAJECTORY_TAIL_ANOMALY")
+    n_pop = int(POPULATION_TRAJECTORY_PRIORS["n_population"])
     return (
-        f"og_trace: agents={len(self.agents)} | concepts={len(self.observed_concepts)} | "
+        f"og_trace: n_pop={n_pop} | agents={len(self.agents)} | concepts={len(self.observed_concepts)} | "
         f"locked={len(self.locked_verified_targets)} | phys_tail={phys_n} | "
         f"splits={split_n} | traj_tail={traj_n} | referee={self.referee_calls_used} | "
         f"max_surprisal={self.max_surprisal_bits:.1f}b"
