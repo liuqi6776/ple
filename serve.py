@@ -2322,12 +2322,64 @@ def format_mcp_catalog(
   return "\n".join(lines)
 
 
+def resolve_json_ref(
+    root_schema: dict[str, Any], node: Any, depth: int = 0
+) -> dict[str, Any]:
+  """Resolves local JSON Schema `$ref` / single-item `allOf` against `$defs`/`definitions`."""
+  if not isinstance(node, dict) or depth > 5:
+    return node if isinstance(node, dict) else {}
+  ref = node.get("$ref")
+  if isinstance(ref, str) and ref.startswith("#/"):
+    cur: Any = root_schema
+    for part in ref[2:].split("/"):
+      if isinstance(cur, dict) and part in cur:
+        cur = cur[part]
+      else:
+        cur = None
+        break
+    if isinstance(cur, dict):
+      merged = dict(resolve_json_ref(root_schema, cur, depth + 1))
+      for k, v in node.items():
+        if k != "$ref":
+          merged[k] = v
+      return merged
+  all_of = node.get("allOf")
+  if isinstance(all_of, list) and len(all_of) == 1 and isinstance(all_of[0], dict):
+    merged = dict(resolve_json_ref(root_schema, all_of[0], depth + 1))
+    for k, v in node.items():
+      if k != "allOf":
+        merged[k] = v
+    return merged
+  return node
+
+
+def _remap_single_required_field(
+    root_schema: dict[str, Any],
+    obj_schema: dict[str, Any],
+    obj_args: dict[str, Any],
+) -> dict[str, Any]:
+  """Remaps a single unknown caller key to the sole missing required schema key (e.g. `id -> work_package_id`, `query -> command`)."""
+  if not isinstance(obj_schema, dict) or not isinstance(obj_args, dict) or len(obj_args) != 1:
+    return obj_args
+  resolved = resolve_json_ref(root_schema, obj_schema)
+  props = resolved.get("properties") or {}
+  req = list(resolved.get("required") or [])
+  if not isinstance(props, dict) or len(req) != 1:
+    return obj_args
+  req_k = req[0]
+  prov_k, prov_v = next(iter(obj_args.items()))
+  if req_k in obj_args or prov_k in props or prov_v is None:
+    return obj_args
+  return {req_k: prov_v}
+
+
 def build_readonly_mcp_args(schema: dict[str, Any]) -> dict[str, Any] | None:
-  """Builds minimal read-only listing arguments from a tool's JSON schema."""
+  """Builds minimal read-only listing arguments from a tool's JSON schema (including `$defs`/`$ref`)."""
   if not isinstance(schema, dict):
     return {}
-  props = schema.get("properties") or {}
-  req = list(schema.get("required") or [])
+  root = resolve_json_ref(schema, schema)
+  props = root.get("properties") or {}
+  req = list(root.get("required") or [])
 
   def fill_obj(p: dict[str, Any], r: list[str]) -> dict[str, Any] | None:
     out: dict[str, Any] = {}
@@ -2340,10 +2392,11 @@ def build_readonly_mcp_args(schema: dict[str, Any]) -> dict[str, Any] | None:
       out["directory"] = "/"
     for rk in r:
       if rk not in out:
-        spec = p.get(rk) if isinstance(p.get(rk), dict) else {}
+        raw_spec = p.get(rk) if isinstance(p.get(rk), dict) else {}
+        spec = resolve_json_ref(schema, raw_spec)
         if "default" in spec:
           out[rk] = spec["default"]
-        elif spec.get("type") == "object":
+        elif spec.get("type") == "object" or "properties" in spec:
           sub = fill_obj(spec.get("properties") or {}, list(spec.get("required") or []))
           if sub is None:
             return None
@@ -2352,49 +2405,48 @@ def build_readonly_mcp_args(schema: dict[str, Any]) -> dict[str, Any] | None:
           return None
     return out
 
-  for wrap_k in ("request", "input"):
-    if wrap_k in props and isinstance(props[wrap_k], dict) and (
-        props[wrap_k].get("type") == "object" or "properties" in props[wrap_k]
-    ):
-      sub_schema = props[wrap_k]
-      sub = fill_obj(
-          sub_schema.get("properties") or {},
-          list(sub_schema.get("required") or []),
-      )
-      if sub is None:
-        return None
-      return {wrap_k: sub}
+  for wrap_k in ("request", "input", "params", "data"):
+    if wrap_k in props and isinstance(props[wrap_k], dict):
+      sub_schema = resolve_json_ref(schema, props[wrap_k])
+      if sub_schema.get("type") == "object" or "properties" in sub_schema:
+        sub = fill_obj(
+            sub_schema.get("properties") or {},
+            list(sub_schema.get("required") or []),
+        )
+        if sub is None:
+          return None
+        return {wrap_k: sub}
   return fill_obj(props, req)
 
 
 def normalize_mcp_args(
     schema: dict[str, Any], args: dict[str, Any]
 ) -> dict[str, Any]:
-  """Auto-wraps or unwraps single-key `{"request": {...}}` / `{"input": {...}}` MCP tool arguments."""
+  """Auto-wraps/unwraps single-key (`request`/`input`/`params`/`data`, including `$defs`/`$ref`) and single-required-field MCP args."""
   if not isinstance(schema, dict) or not isinstance(args, dict):
     return args
-  props = schema.get("properties") or {}
+  root = resolve_json_ref(schema, schema)
+  props = root.get("properties") or {}
   if not isinstance(props, dict):
     return args
   prop_keys = list(props.keys())
-  for wrap_k in ("request", "input"):
-    if (
-        prop_keys == [wrap_k]
-        and isinstance(props.get(wrap_k), dict)
-        and (
-            props[wrap_k].get("type") == "object"
-            or "properties" in props[wrap_k]
-        )
-        and wrap_k not in args
-    ):
-      return {wrap_k: args}
+  for wrap_k in ("request", "input", "params", "data"):
+    if prop_keys == [wrap_k] and isinstance(props.get(wrap_k), dict):
+      sub_schema = resolve_json_ref(schema, props[wrap_k])
+      if sub_schema.get("type") == "object" or "properties" in sub_schema:
+        if wrap_k in args and isinstance(args.get(wrap_k), dict):
+          inner = _remap_single_required_field(schema, sub_schema, args[wrap_k])
+          return {wrap_k: inner}
+        if wrap_k not in args:
+          inner = _remap_single_required_field(schema, sub_schema, args)
+          return {wrap_k: inner}
     if (
         wrap_k not in props
         and list(args.keys()) == [wrap_k]
         and isinstance(args.get(wrap_k), dict)
     ):
-      return args[wrap_k]
-  return args
+      return _remap_single_required_field(schema, root, args[wrap_k])
+  return _remap_single_required_field(schema, root, args)
 
 
 MCP_RECON_ALLOW = re.compile(
@@ -2789,9 +2841,12 @@ class PLEApexHarness:
                 f" before final verification:\n\n{audit_md}"
                 + (f"\n\n{pg_audit_note}" if pg_audit_note else "")
                 + "\n\nKeep internal reasoning brief (<5 sentences) and IMMEDIATELY"
-                " execute `bash` / Python tools to fix EVERY failed"
-                " check (make sure all required deliverables are"
-                " written at the exact requested paths, 3D IFC models have ZERO"
+                " execute tools (`mcp_find` / `mcp_call` for any uninspected MCP"
+                " apps such as `mail`, `mysql`/`postgres`, `openproject`, `wiki`,"
+                " `nextcloud`, `rocketchat`/`zulip`, plus `bash` / Python tools)"
+                " to fix EVERY failed check (incorporate any newly discovered MCP"
+                " holds/emails/SQL records/drawings, ensure all required deliverables"
+                " are written at the exact requested paths, 3D IFC models have ZERO"
                 " hard clashes, Excel formulas are recalculated with zero errors,"
                 " and ZIP/IFC/DOCX archives are valid), then reply with your"
                 " updated engineering summary."
