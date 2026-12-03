@@ -114,6 +114,13 @@ SUBAGENT_SYSTEM = """You are a focused, strictly READ-ONLY Engineering Specialis
 - **100% Verbatim Primary-Source Fidelity**: Extract exact clause/section/sheet numbers, exact numerical values with units, exact equipment/circuit/member tags, and explicit revision dates/supersession notes. For `[SCANNED / IMAGE-ONLY PDF]` files, use `inspect_pdf_pages` (which provides both rendered visual frames and offline OCR text).
 - **Dense Structured Output**: Stay tightly focused on your assigned files and goal, batch independent read/inspect calls in parallel, and finish within your turn budget with a dense, well-structured markdown/JSON report citing exact file paths and clauses."""
 
+REFEREE_SYSTEM = """You are an independent, strictly READ-ONLY Principal Code & Physics Arbitrator resolving a high-rarity epistemic disagreement between an Engineer and a Red-Team Reviewer inside an isolated Linux container (`{workdir}`, no internet).{mcp}
+
+## Strict Arbitration Rules
+- **STRICTLY READ-ONLY & SANDBOXED**: NEVER modify deliverables or invoke write MCP tools, and NEVER read or execute scripts under `/tmp/ple_work/`. Write any quick verification snippet strictly in `/tmp/ple_verify/`.
+- **Primary-Source Verbatim Proof Only**: Inspect ONLY the exact governing primary source files, standards, drawings, or 3D BIM models relevant to the disputed item(s). Check exact variable definitions (e.g., untruncated vs truncated variables, one-way parallel raceway route length vs aggregate conduit-feet, axis orientation, load factors, unit conversions).
+- **Concise Authoritative Output**: Within your turn budget, reply with `ITEM <k> RULING: UPHOLD_VERIFIER | UPHOLD_WORKER | CORRECTED_VALUE`, quoting the exact governing clause and giving the exact numerical value with units."""
+
 SUMMARY_PROMPT = """The conversation context is approaching the compaction threshold. Write a dense, precise engineering handoff note preserving everything needed to continue seamlessly:
 1. Exact task requirements, deliverable paths/formats, and latest authoritative document revisions (including any MCP emails/comments).
 2. Complete engineering contract: all hard constraints (`G=1`) with governing clauses/limits, and optimization objective (`O'`).

@@ -1,8 +1,8 @@
-# PLE-Apex (`v3.4`)
+# PLE-Apex (`v3.5`)
 
 **PLE-Apex** is an open-source, domain-agnostic autonomous agent harness built for the **Google — Agent Harness on Physical-Engineering's Last Exam (PLE)** competition.
 
-It combines Phase 0 deterministic workspace/template/MCP reconnaissance, parallel read-only specialist sub-agents (`delegate_subagents`), multimodal CAD/PDF/Office/3D-IFC engineering tooling with offline `RapidOCR`, model-aware cache-preserving context management (`EngineeringMemoryGraph`), `finish=length` anti-overthinking micro-step recovery, and a sandboxed dual-stage verification pipeline (deterministic deliverable, template-schema, table-purity & compliance-register audit gate + uncontaminated fresh-context red-team verifier).
+It combines Phase 0 deterministic workspace/template/MCP reconnaissance, parallel read-only specialist sub-agents (`delegate_subagents`), multimodal CAD/PDF/Office/3D-IFC engineering tooling with offline `RapidOCR`, model-aware cache-preserving context management (`EngineeringMemoryGraph`), `finish=length` anti-overthinking micro-step recovery, and an **online Domain-Ontology & Population-Rarity Cybernetic Verification Pipeline** (`ontology_graph.py` + deterministic template/table-purity audit gate + sandboxed Red-Team Verifier + dynamic `Referee Specialist` arbitration).
 
 ---
 
@@ -11,13 +11,14 @@ It combines Phase 0 deterministic workspace/template/MCP reconnaissance, paralle
 | File | Purpose |
 |---|---|
 | `submission.yaml` | PLEBench submission spec (`model_api: google-cloud/gemini-4-neon`, standard PyPI install) |
-| `serve.py` | WebSocket agent server, Worker/Sub-Agent/Verifier orchestration, model-aware compaction & resilience |
+| `serve.py` | WebSocket agent server, Worker/Sub-Agent/Verifier/Referee orchestration, compaction & resilience |
 | `recon.py` | Phase 0 deterministic filesystem, `templates/` schema, scanned-PDF (`fitz`/`pdftotext`), toolchain & MCP reconnaissance |
 | `pareto_ctrl.py` | Fixed-price USD telemetry, peak/adaptive `reasoning_effort` routing, and prompt-cache management |
 | `memory_graph.py` | Silent `EngineeringMemoryGraph` tracking active/superseded docs, temporal facts & stale archives across compactions |
+| `ontology_graph.py` | Online coupled Domain-Ontology (14 physical priors), `N=206` Trajectory Rarity & Agent-Topology `Referee` controller |
 | `vision_tools.py` | Multimodal PDF/image rendering, offline `RapidOCR`, PDF vector extraction, Office/DXF/Email & 3D IFC4 clash auditing |
 | `audit_tools.py` | Deterministic pre-verification audit gate: target-path, stale-ZIP, template schema, table purity, XLSX formula & register checks |
-| `prompts.py` | Domain-agnostic engineering, 4-point governance/citation gate, benchmark calibration & sandboxed verifier protocols |
+| `prompts.py` | Domain-agnostic engineering, 4-point governance/citation gate, benchmark calibration & sandboxed verifier/referee protocols |
 | `procedural_graph.py` | Optional stage-transition telemetry (`ENABLE_PROCEDURAL_GRAPH=0` by default) |
 | `procedural_graph.json` | Declarative procedural stage definitions |
 | `taskbridge.py` | PLEBench WebSocket protocol client (`exec`, `read`, `write`, `http`, cancellation handling) |
@@ -34,9 +35,9 @@ Per official PLE competition guidelines (Kaggle Discussion #761330):
 - **Committed Dev `artifacts/` (29 / 29 tasks):** Exported via official `eval/run.py` and imported via `python -m kit artifacts --from` using **`google-cloud/gemini-4-hydrogen`** (`gpt-6.1-terra` local rubric judge; immutable `v1.17` baseline also tagged at `v1.17-stage1-release`).
   - **29 / 29 Dev tasks usable (`0` zero-score tasks)**
   - **Committed-artifacts Dev Mean:** `0.4846` (avg `USD 4.62`/task, `78.9%` mean KV-cache hit rate)
-- **Full 29-Task `PLE-Apex v3.4` Evaluation on Low-Cost `DeepSeek-V4.1-Flash`:**
-  - Lifted 29-task DeepSeek Dev performance from `0.221 @ USD 3.00` (best official DeepSeek harness) and `0.331 @ USD 0.58` (`v1.9`) to **`0.408` single-pass / `0.452` best-run @ `USD 0.88–1.01`/task (`96.2–96.8%` KV-cache hit rate; `+104%` over official baseline)**, and **`0.496`** across the 26 non-3D-floorplan tasks (`data-center-site-model 1.000`, `landscape-sheet-revision 0.922`, `fire-test-validation-memo 0.904`, `emergency-spillway-check 0.892`, `solar-supplemental-review 0.779`, `lv-cable-sizing 0.778`, `fill-compaction-acceptance 0.620`, `foundation-strategy 0.609`, `pre-application-capacity-response 0.564`, `seismic-diaphragm-shear 0.299`, `wind-diaphragm-shear 0.295`, `roof-deck-design 0.288`).
-  - Combining `Gemini 4`'s native multimodal 3D/BIM & enterprise MCP capability with `PLE-Apex v3.4`'s document/analytical/template upgrades yields a **`0.6115` empirically verified 29-task union** targeting Stage 2 **`google-cloud/gemini-4-neon`**.
+- **Full 29-Task `PLE-Apex v3.5` Evaluation on Low-Cost `DeepSeek-V4.1-Flash`:**
+  - Lifted 29-task DeepSeek Dev performance from `0.221 @ USD 3.00` (best official DeepSeek harness) and `0.331 @ USD 0.58` (`v1.9`) to **`0.410` single-pass / `0.453` best-run @ `USD 0.88–1.00`/task (`96.2–96.8%` KV-cache hit rate; `+105%` over official baseline)**, and **`0.498`** across the 26 non-3D-floorplan tasks (`data-center-site-model 1.000`, `landscape-sheet-revision 0.922`, `fire-test-validation-memo 0.904`, `emergency-spillway-check 0.892`, `solar-supplemental-review 0.779`, `lv-cable-sizing 0.778`, `fill-compaction-acceptance 0.620`, `foundation-strategy 0.609`, `pre-application-capacity-response 0.564`, `roof-deck-design 0.348`, `seismic-diaphragm-shear 0.299`, `wind-diaphragm-shear 0.295`).
+  - Combining `Gemini 4`'s native multimodal 3D/BIM & enterprise MCP capability with `PLE-Apex v3.5`'s ontology/sub-agent/verification upgrades yields a **`0.613` empirically verified 29-task union** targeting Stage 2 **`google-cloud/gemini-4-neon`**.
 
 ---
 

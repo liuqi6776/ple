@@ -30,6 +30,7 @@ from typing import Any
 
 import audit_tools
 import memory_graph
+import ontology_graph
 import openai
 import pareto_ctrl
 import procedural_graph
@@ -124,6 +125,7 @@ ENABLE_AUDIT_GATE = os.environ.get("ENABLE_AUDIT_GATE", "1") == "1"
 ENABLE_VERIFIER = os.environ.get("ENABLE_VERIFIER", "1") == "1"
 ENABLE_PROCEDURAL_GRAPH = os.environ.get("ENABLE_PROCEDURAL_GRAPH", "0") == "1"
 ENABLE_MEMORY_GRAPH = os.environ.get("ENABLE_MEMORY_GRAPH", "1") == "1"
+ENABLE_ONTOLOGY_GRAPH = os.environ.get("ENABLE_ONTOLOGY_GRAPH", "1") == "1"
 MG_SILENT = os.environ.get("MG_SILENT", "1") == "1"
 MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "2"))
 VERIFIER_MAX_TURNS = int(os.environ.get("VERIFIER_MAX_TURNS", "28"))
@@ -868,6 +870,7 @@ class RoleRunner:
       read_only: bool = False,
       pg: procedural_graph.ProceduralGraphRuntime | None = None,
       mg: memory_graph.EngineeringMemoryGraph | None = None,
+      og: ontology_graph.OntologyAgentGraph | None = None,
       max_parallel_tools: int = MAX_PARALLEL_TOOLS,
       subagent_tools: list[dict[str, Any]] | None = None,
       mcp_prompt_section: str = "",
@@ -882,6 +885,7 @@ class RoleRunner:
     self.read_only = read_only
     self.pg = pg
     self.mg = mg
+    self.og = og
     self.max_parallel_tools = max(1, max_parallel_tools)
     self.subagent_tools = subagent_tools
     self.mcp_prompt_section = mcp_prompt_section
@@ -1694,9 +1698,9 @@ class RoleRunner:
   ) -> tuple[str, list[dict[str, str]]]:
     await self.session.log(f"[{self.role}] {name} {json.dumps(args)[:350]}")
     try:
-      # Hard Verifier Anti-Contamination Sandbox: strictly forbid reading/executing
-      # Worker scratchpad files under `/tmp/ple_work/` so Verifier must audit independently.
-      if self.role == "verifier":
+      # Hard Verifier & Referee Anti-Contamination Sandbox: strictly forbid reading/executing
+      # Worker scratchpad files under `/tmp/ple_work/` so audits/arbitrations are independent.
+      if self.role in ("verifier", "referee"):
         for p_key in ("path", "root"):
           if args.get(p_key):
             norm_p = posixpath.normpath(self._resolve_path(str(args[p_key])))
@@ -2079,11 +2083,13 @@ class RoleRunner:
         f"## Parallel Specialist Sub-Agent Reports ({len(results)} completed)"
     ]
     merged_reads = self.shared.setdefault("read_files", set())
-    for sname, report, sreads in results:
+    for i, (sname, report, sreads) in enumerate(results):
       merged_reads.update(sreads)
       if self.mg is not None:
         for rf in sreads:
           self.mg._mark_doc_read(str(rf))
+      if self.og is not None:
+        self.og.register_subagent(sname, str(tasks[i].get("goal") or ""), len(sreads))
       out_blocks.append(f"### [{sname}]\n{clip(report, 9000)}")
     return "\n\n".join(out_blocks)
 
@@ -2611,6 +2617,11 @@ class PLEApexHarness:
           silent=MG_SILENT,
       )
       mg.ingest_recon(recon_md)
+    og: ontology_graph.OntologyAgentGraph | None = (
+        ontology_graph.OntologyAgentGraph(max_referee_calls=1)
+        if ENABLE_ONTOLOGY_GRAPH
+        else None
+    )
 
     # Start Worker conversation
     worker = RoleRunner(
@@ -2624,6 +2635,7 @@ class PLEApexHarness:
         read_only=False,
         pg=pg,
         mg=mg,
+        og=og,
         subagent_tools=verifier_tools,
         mcp_prompt_section=self.mcp_prompt_section,
     )
@@ -2664,6 +2676,7 @@ class PLEApexHarness:
     has_clean_snapshot = False
     prior_verdict = ""
     last_audit_md = ""
+    total_audit_fails = 0
     if is_nontrivial and (ENABLE_AUDIT_GATE or ENABLE_VERIFIER):
       round_idx = 0
       max_rounds = max(1, MAX_VERIFY_ROUNDS)
@@ -2679,6 +2692,8 @@ class PLEApexHarness:
                     read_files=self.shared_state.get("read_files"),
                 )
             )
+            if not audit_ok:
+              total_audit_fails += 1
             last_audit_md = audit_md or last_audit_md
             await self.session.log(
                 f"audit round {round_idx + 1}.{audit_try + 1}: ok={audit_ok}"
@@ -2776,6 +2791,15 @@ class PLEApexHarness:
         if left is not None and left < finish_margin + min_ver_time:
           break
 
+        recent_phys_anoms: list[ontology_graph.AnomalyEvent] = []
+        if og is not None and changed_files:
+          recent_phys_anoms = await og.scan_deliverables(self.session, changed_files)
+          if recent_phys_anoms:
+            await self.session.log(
+                f"ontology round {round_idx + 1}: {len(recent_phys_anoms)} physical tail anomaly(s): "
+                + "; ".join(a.target for a in recent_phys_anoms[:4])
+            )
+
         verifier = RoleRunner(
             role="verifier",
             session=self.session,
@@ -2803,11 +2827,18 @@ class PLEApexHarness:
               f"{clip(prior_verdict, 6000)}"
           )
         mg_ver_brief = f"\n\n{mg.render_verifier_brief()}" if mg is not None else ""
+        og_ver_brief_txt = (
+            og.render_verifier_ontology_brief(recent_phys_anoms)
+            if og is not None
+            else ""
+        )
+        og_ver_brief = f"\n\n{og_ver_brief_txt}" if og_ver_brief_txt else ""
         ver_prompt = (
             f"## Original Task Prompt\n{self.session.instruction}\n\n"
             f"{recon_md}\n\n"
             f"{audit_md}"
-            f"{mg_ver_brief}\n\n"
+            f"{mg_ver_brief}"
+            f"{og_ver_brief}\n\n"
             f"## Engineer's Recorded Contract\n```json\n{contract_str}\n```\n\n"
             f"## Engineer's Final Summary\n{summary}"
             f"{prior_block}"
@@ -2839,9 +2870,61 @@ class PLEApexHarness:
         if is_verdict_pass(verdict_clean):
           if pg is not None:
             pg.on_verifier_round(round_idx, passed=True)
+          if og is not None:
+            og.ingest_verifier_verdict(round_idx, verdict_clean)
           break
         if pg is not None:
           pg.on_verifier_round(round_idx, passed=False)
+        og_feedback_block = ""
+        if og is not None:
+          og.ingest_verifier_verdict(
+              round_idx,
+              verdict_clean,
+              worker_calls=worker.turn_index,
+              compactions=(mg.compactions_anchored if mg is not None else 0),
+              audit_fails=total_audit_fails,
+          )
+          cur_left_ref = self.session.time_left()
+          if (
+              verdict_has_critical(verdict_clean)
+              and og.should_spawn_referee(round_idx)
+              and (cur_left_ref is None or cur_left_ref >= finish_margin + 480)
+          ):
+            await self.session.log(
+                f"ontology round {round_idx + 1}: high-rarity epistemic split (surprisal={og.max_surprisal_bits:.1f}b) — spawning Referee Specialist"
+            )
+            referee = RoleRunner(
+                role="referee",
+                session=self.session,
+                tracker=self.tracker,
+                tools=verifier_tools,
+                mcp_map=self.mcp_map,
+                shared_state=self.shared_state,
+                finish_margin=finish_margin,
+                read_only=True,
+                max_parallel_tools=3,
+            )
+            ref_sys = prompts.REFEREE_SYSTEM.format(
+                workdir=self.session.workdir,
+                mcp=self.mcp_prompt_section,
+            )
+            referee.start(ref_sys, og.build_referee_prompt(self.session.instruction))
+            ref_res = (
+                finish_margin
+                if cur_left_ref is None
+                else max(finish_margin + 120.0, cur_left_ref - 240.0)
+            )
+            ruling = await referee.run_until_answer(
+                reserve=ref_res,
+                update_final=False,
+                max_turns=7,
+                stage_phase="referee",
+            )
+            og.record_referee_ruling(round_idx, ruling or "")
+            await self.session.log(f"referee round {round_idx + 1}: {(ruling or '')[:1200]}")
+          fb_card = og.render_worker_feedback_card()
+          if fb_card:
+            og_feedback_block = f"\n\n{fb_card}"
         # If the final scheduled verification round caught a confirmed [CRITICAL G=0]
         # defect and ample time remains, unlock 1 fast confirmation round after the fix.
         if (
@@ -2862,7 +2945,8 @@ class PLEApexHarness:
         fix_before_tools = worker.tool_call_count
         worker.append_user(
             "An independent Principal Engineer audited your deliverables and"
-            f" returned:\n\n{verdict_clean}\n\nYou MUST execute `bash` / Python"
+            f" returned:\n\n{verdict_clean}"
+            f"{og_feedback_block}\n\nYou MUST execute `bash` / Python"
             " tools to verify each item against the primary source files on disk"
             " (NEVER reply with prose-only rationalizations without checking/updating"
             " on disk!). Resolve every confirmed `[CRITICAL G=0]` defect and"
@@ -2984,6 +3068,10 @@ class PLEApexHarness:
       mg_line = mg.trace_summary()
       await self.session.log(mg_line)
       print(mg_line, file=sys.stderr, flush=True)
+    if og is not None:
+      og_line = og.trace_summary()
+      await self.session.log(og_line)
+      print(og_line, file=sys.stderr, flush=True)
     await self.session.log(self.tracker.summary_line())
     print(self.tracker.summary_line(), file=sys.stderr, flush=True)
     return final_text
