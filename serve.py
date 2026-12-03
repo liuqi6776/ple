@@ -36,6 +36,7 @@ import pareto_ctrl
 import procedural_graph
 import prompts
 import recon
+import rl_policy
 import taskbridge
 import vision_tools
 
@@ -126,6 +127,7 @@ ENABLE_VERIFIER = os.environ.get("ENABLE_VERIFIER", "1") == "1"
 ENABLE_PROCEDURAL_GRAPH = os.environ.get("ENABLE_PROCEDURAL_GRAPH", "0") == "1"
 ENABLE_MEMORY_GRAPH = os.environ.get("ENABLE_MEMORY_GRAPH", "1") == "1"
 ENABLE_ONTOLOGY_GRAPH = os.environ.get("ENABLE_ONTOLOGY_GRAPH", "1") == "1"
+ENABLE_RL_POLICY = os.environ.get("ENABLE_RL_POLICY", "1") == "1"
 MG_SILENT = os.environ.get("MG_SILENT", "1") == "1"
 MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "2"))
 VERIFIER_MAX_TURNS = int(os.environ.get("VERIFIER_MAX_TURNS", "28"))
@@ -2667,6 +2669,7 @@ class PLEApexHarness:
   async def run(self) -> str:
     await self._connect_mcp()
     left = self.session.time_left()
+    initial_budget = float(left) if (left is not None and left > 0) else 0.0
     finish_margin = (
         FINISH_MARGIN_SEC
         if left is None
@@ -2729,6 +2732,26 @@ class PLEApexHarness:
         ontology_graph.OntologyAgentGraph(max_referee_calls=1)
         if ENABLE_ONTOLOGY_GRAPH
         else None
+    )
+    rl_ctrl: rl_policy.ParetoRLController | None = (
+        rl_policy.ParetoRLController() if ENABLE_RL_POLICY else None
+    )
+    has_struct_opt_hint = bool(
+        re.search(
+            r"\.(?:xlsx|xlsm|ifc|dxf|zip)\b|templates/",
+            f"{self.session.instruction}\n{recon_md[:4000]}",
+            re.I,
+        )
+    )
+    active_doc_est = (
+        len([d for d in mg.docs.values() if d.status == "active"])
+        if mg is not None and mg.docs
+        else max(1, total_files)
+    )
+    model_cost_scale = (
+        9.0
+        if "neon" in MODEL.lower()
+        else (5.0 if "hydrogen" in MODEL.lower() else 1.1)
     )
 
     # Start Worker conversation
@@ -2977,10 +3000,32 @@ class PLEApexHarness:
             if left is None
             else max(finish_margin, left * ver_share if left > 900 else finish_margin)
         )
+        round_cost_before = self.tracker.total.cost_usd
+        t_ratio = (
+            (left / initial_budget)
+            if (left is not None and initial_budget > 0)
+            else max(0.15, 1.0 - 0.25 * round_idx)
+        )
+        rl_ver_dec: rl_policy.RLDecision | None = None
+        if rl_ctrl is not None:
+          phi_ver = rl_policy.build_state_vector(
+              active_corpus_count=active_doc_est,
+              has_structured_opt=has_struct_opt_hint,
+              has_multi_mcp=(len(self.mcp_map) >= 20),
+              round_idx=round_idx,
+              locked_verified_count=(len(og.locked_verified_targets) if og is not None else 0),
+              max_surprisal_bits=(og.max_surprisal_bits if og is not None else 0.0),
+              time_left_ratio=t_ratio,
+          )
+          rl_ver_dec = rl_ctrl.select_action(phi_ver, allow_referee=False)
         ver_turns = (
-            VERIFIER_MAX_TURNS
-            if round_idx == 0
-            else (min(18, VERIFIER_MAX_TURNS) if round_idx == 1 else min(12, VERIFIER_MAX_TURNS))
+            min(VERIFIER_MAX_TURNS, rl_ver_dec.spec.verifier_max_turns)
+            if rl_ver_dec is not None
+            else (
+                VERIFIER_MAX_TURNS
+                if round_idx == 0
+                else (min(18, VERIFIER_MAX_TURNS) if round_idx == 1 else min(12, VERIFIER_MAX_TURNS))
+            )
         )
         verdict = await verifier.run_until_answer(
             reserve=ver_reserve, update_final=False, max_turns=ver_turns
@@ -2999,10 +3044,22 @@ class PLEApexHarness:
             pg.on_verifier_round(round_idx, passed=True)
           if og is not None:
             og.ingest_verifier_verdict(round_idx, verdict_clean)
+          if rl_ctrl is not None and rl_ver_dec is not None:
+            c_rat = (
+                self.tracker.total.cached_tokens / max(1, self.tracker.total.input_tokens)
+            )
+            rl_ctrl.observe_round_outcome(
+                rl_ver_dec,
+                post_audit_ok=audit_ok,
+                verifier_converged=True,
+                cache_hit_ratio=c_rat,
+                round_cost_norm=(self.tracker.total.cost_usd - round_cost_before) / model_cost_scale,
+            )
           break
         if pg is not None:
           pg.on_verifier_round(round_idx, passed=False)
         og_feedback_block = ""
+        rl_fix_dec: rl_policy.RLDecision | None = None
         if og is not None:
           og.ingest_verifier_verdict(
               round_idx,
@@ -3011,10 +3068,42 @@ class PLEApexHarness:
               compactions=(mg.compactions_anchored if mg is not None else 0),
               audit_fails=total_audit_fails,
           )
+        if rl_ctrl is not None:
+          cur_left_rl = self.session.time_left()
+          t_ratio_fix = (
+              (cur_left_rl / initial_budget)
+              if (cur_left_rl is not None and initial_budget > 0)
+              else max(0.15, 1.0 - 0.25 * round_idx)
+          )
+          phi_fix = rl_policy.build_state_vector(
+              active_corpus_count=active_doc_est,
+              has_structured_opt=has_struct_opt_hint,
+              has_multi_mcp=(len(self.mcp_map) >= 20),
+              round_idx=round_idx,
+              locked_verified_count=(len(og.locked_verified_targets) if og is not None else 0),
+              max_surprisal_bits=(og.max_surprisal_bits if og is not None else 0.0),
+              time_left_ratio=t_ratio_fix,
+          )
+          can_ref = bool(
+              og is not None
+              and og.last_round_splits
+              and og.referee_calls_used < og.max_referee_calls
+          )
+          rl_fix_dec = rl_ctrl.select_action(phi_fix, allow_referee=can_ref)
+          await self.session.log(
+              f"rl round {round_idx + 1}: action={rl_fix_dec.action}"
+              f" (A_LCB={rl_fix_dec.a_lcb:+.3f}, unc={rl_fix_dec.uncertainty:.3f})"
+          )
+        if og is not None:
           cur_left_ref = self.session.time_left()
+          ref_gate = (
+              rl_fix_dec.spec.referee_surprisal_gate
+              if rl_fix_dec is not None
+              else 4.0
+          )
           if (
               verdict_has_critical(verdict_clean)
-              and og.should_spawn_referee(round_idx)
+              and og.should_spawn_referee(round_idx, min_surprisal=ref_gate)
               and (cur_left_ref is None or cur_left_ref >= finish_margin + 480)
           ):
             await self.session.log(
@@ -3052,6 +3141,10 @@ class PLEApexHarness:
           fb_card = og.render_worker_feedback_card()
           if fb_card:
             og_feedback_block = f"\n\n{fb_card}"
+        if rl_ctrl is not None and rl_fix_dec is not None:
+          rl_guard = rl_ctrl.render_surgical_guard_note(rl_fix_dec)
+          if rl_guard:
+            og_feedback_block = f"{og_feedback_block}{rl_guard}" if og_feedback_block else f"\n\n## [Pareto RL Policy Guidance]{rl_guard}"
         # If the final scheduled verification round caught a confirmed [CRITICAL G=0]
         # defect and ample time remains, unlock 1 fast confirmation round after the fix.
         if (
@@ -3087,11 +3180,16 @@ class PLEApexHarness:
             " files, MCP actions, and verified key numbers with units (do not"
             " include internal reviewer tags such as `FIX_REQUIRED`)."
         )
+        eff_fix_turns = (
+            min(FIX_MAX_TURNS, rl_fix_dec.spec.fix_max_turns)
+            if rl_fix_dec is not None
+            else FIX_MAX_TURNS
+        )
         summary = (
             await worker.run_until_answer(
                 reserve=finish_margin,
                 update_final=True,
-                max_turns=FIX_MAX_TURNS,
+                max_turns=eff_fix_turns,
                 stage_phase="fix",
             )
             or summary
@@ -3167,6 +3265,17 @@ class PLEApexHarness:
             await self.session.log(
                 f"ratchet: restored {restored} clean deliverable file(s) before exit"
             )
+        if rl_ctrl is not None and rl_fix_dec is not None:
+          c_rat_fix = (
+              self.tracker.total.cached_tokens / max(1, self.tracker.total.input_tokens)
+          )
+          rl_ctrl.observe_round_outcome(
+              rl_fix_dec,
+              post_audit_ok=(post_ok if ENABLE_AUDIT_GATE else True),
+              verifier_converged=(not verdict_has_critical(verdict_clean)),
+              cache_hit_ratio=c_rat_fix,
+              round_cost_norm=(self.tracker.total.cost_usd - round_cost_before) / model_cost_scale,
+          )
         round_idx += 1
 
     final_text = (summary or self.session.final_message or "").strip()
@@ -3209,6 +3318,10 @@ class PLEApexHarness:
       og_line = og.trace_summary()
       await self.session.log(og_line)
       print(og_line, file=sys.stderr, flush=True)
+    if rl_ctrl is not None:
+      rl_line = rl_ctrl.trace_summary()
+      await self.session.log(rl_line)
+      print(rl_line, file=sys.stderr, flush=True)
     await self.session.log(self.tracker.summary_line())
     print(self.tracker.summary_line(), file=sys.stderr, flush=True)
     return final_text

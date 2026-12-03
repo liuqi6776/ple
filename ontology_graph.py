@@ -689,14 +689,16 @@ class OntologyAgentGraph:
 
     return new_events
 
-  def should_spawn_referee(self, round_idx: int) -> bool:
+  def should_spawn_referee(
+      self, round_idx: int, min_surprisal: float = 4.0
+  ) -> bool:
     """Returns True when a rare epistemic/physical anomaly warrants independent arbitration."""
     if self.referee_calls_used >= self.max_referee_calls:
       return False
     if not self.last_round_splits:
       return False
-    # Trigger on genuine high-surprisal epistemic split (>= 4.0 bits, i.e., p_pop <= 6.25%)
-    return self.max_surprisal_bits >= 4.0 and round_idx <= 1
+    # Trigger on genuine high-surprisal epistemic split (>= min_surprisal bits)
+    return self.max_surprisal_bits >= float(min_surprisal) and round_idx <= 1
 
   def build_referee_prompt(self, instruction: str) -> str:
     """Builds a compact, surgical prompt for the Referee Specialist Sub-Agent."""
