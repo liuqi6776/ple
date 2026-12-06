@@ -878,31 +878,40 @@ class OntologyAgentGraph:
   def evaluate_sheaf_coboundary(
       self, sheaf_scalars: list[dict[str, Any]], tol_rel: float = 0.015
   ) -> list[AnomalyEvent]:
-    """Cellular Sheaf coboundary check `||rho_A(s_A) - rho_B(s_B)||_rel <= tol_rel` across files."""
-    by_concept: dict[str, dict[str, tuple[str, float]]] = {}
-    ambiguous_file_concepts: set[tuple[str, str]] = set()
+    """Cellular Sheaf coboundary check `||rho_A(s_A) - rho_B(s_B)||_rel <= tol_rel` across modalities.
+
+    Groups local sections by `(concept, modality_ext)` first so sibling per-building/per-zone
+    workbooks of the same format (e.g. `CT_CALC_ANNEX.xlsx`, `CT_CALC_CUP.xlsx`, `CT_CALC_LAB.xlsx`)
+    are recognized as multi-instance subsystem schedules rather than false cross-view conflicts,
+    while catching true cross-modality summary desync (`.xlsx` vs `.json` vs `.md` vs `.csv`).
+    """
+    by_concept_mod: dict[str, dict[str, tuple[str, str, float]]] = {}
+    multi_instance_mods: set[tuple[str, str]] = set()
     for item in sheaf_scalars or []:
       cid = str(item.get("concept") or "")
       fid = str(item.get("file_id") or "")
       lbl = str(item.get("label") or fid)
       if not cid or not fid or "register" in lbl.lower() or "finding" in lbl.lower():
         continue
+      mod_ext = "." + fid.rsplit(".", 1)[-1].lower() if "." in fid else fid
+      if mod_ext == ".xlsm":
+        mod_ext = ".xlsx"
       val = float(item.get("val", 0.0))
-      fmap = by_concept.setdefault(cid, {})
-      if fid in fmap:
-        prev_val = fmap[fid][1]
+      mmap = by_concept_mod.setdefault(cid, {})
+      if mod_ext in mmap:
+        prev_val = mmap[mod_ext][2]
         if abs(prev_val - val) / max(abs(prev_val), abs(val), 1.0) > 0.005:
-          # Same file holds multiple distinct scenarios/alternatives for this concept -> skip file
-          ambiguous_file_concepts.add((cid, fid))
+          # Multiple distinct subsystem files/scenarios in the same modality -> not a unique global scalar
+          multi_instance_mods.add((cid, mod_ext))
       else:
-        fmap[fid] = (f"{lbl}::{item.get('key', cid)}", val)
+        mmap[mod_ext] = (fid, f"{lbl}::{item.get('key', cid)}", val)
 
     found: list[AnomalyEvent] = []
-    for cid, fmap in by_concept.items():
+    for cid, mmap in by_concept_mod.items():
       clean_entries = [
           (fid, ref_lbl, v)
-          for fid, (ref_lbl, v) in fmap.items()
-          if (cid, fid) not in ambiguous_file_concepts
+          for mod_ext, (fid, ref_lbl, v) in mmap.items()
+          if (cid, mod_ext) not in multi_instance_mods
       ]
       if len(clean_entries) < 2:
         continue
