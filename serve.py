@@ -31,6 +31,7 @@ from typing import Any
 import audit_tools
 import memory_graph
 import ontology_graph
+from ontology_graph import is_verdict_pass, verdict_has_critical
 import openai
 import pareto_ctrl
 import procedural_graph
@@ -135,7 +136,7 @@ WORKER_MAX_TURNS = int(os.environ.get("WORKER_MAX_TURNS", "200"))
 FIX_MAX_TURNS = int(os.environ.get("FIX_MAX_TURNS", "40"))
 
 _FILE_REF_RE = re.compile(
-    r"[\w\-. ()/]+\.(?:pdf|docx|doc|xlsx|xlsm|xls|csv|dxf|eml|md|txt|json|ifc|sec)\b",
+    r"[\w\-. ()/]+\.(?:pdf|docx|doc|xlsx|xlsm|xls|csv|dxf|dwg|fcstd|eml|md|txt|json|yaml|yml|xml|html|htm|pptx|ifc|sec|cc|idf|inp|png|jpg|jpeg|gif|webp)\b",
     re.I,
 )
 
@@ -156,65 +157,6 @@ def extract_file_refs(text: str) -> set[str]:
   return out
 
 
-_ACTIVE_CRITICAL_LINE_RE = re.compile(
-    r"(?:^|\n)\s*(?:[-*•]|\d+[.)])\s*(?:\*\*|`)*\[CRITICAL\b",
-    re.I,
-)
-
-
-def _first_nonempty_verdict_line(verdict_text: str) -> str:
-  for ln in (verdict_text or "").splitlines():
-    s = ln.strip().strip("*_`#> ")
-    if s:
-      return s.upper()
-  return ""
-
-
-def is_verdict_pass(verdict_text: str) -> bool:
-  """Returns True only when a non-empty verifier verdict passes without active major defects."""
-  v = (verdict_text or "").strip()
-  if not v:
-    return False
-  up = v.upper()
-  first_ln = _first_nonempty_verdict_line(v)
-  # Crucial fix (v3.6): when Verifier's first line explicitly says `VERDICT: PASS`
-  # (and `FIX_REQUIRED` does not appear anywhere), retrospective mentions of
-  # "Prior [CRITICAL G=0] findings resolved" in the body must NOT flip PASS -> FAIL!
-  if (
-      first_ln.startswith("VERDICT: PASS")
-      and "FIX_REQUIRED" not in up
-      and not _ACTIVE_CRITICAL_LINE_RE.search(v)
-  ):
-    return True
-  has_major = ("[CRITICAL" in up) or ("[OPTIMIZATION" in up)
-  if has_major:
-    return False
-  if (
-      "VERDICT: PASS" in up
-      or v.strip("*_. \r\n\t").upper() == "PASS"
-      or ("FIX_REQUIRED" in up and not has_major)
-  ):
-    return True
-  if "FIX_REQUIRED" not in up and any(
-      phrase in up
-      for phrase in (
-          "ALL 5 GATES PASS",
-          "ALL GATES PASS",
-          "ZERO CONFIRMED DEFECTS",
-          "NO CRITICAL OR MAJOR",
-          "PRIOR FINDINGS — RESOLVED",
-          "PRIOR FINDINGS - RESOLVED",
-      )
-  ):
-    return True
-  return False
-
-
-def verdict_has_critical(verdict_text: str) -> bool:
-  """Returns True if verifier flagged an active [CRITICAL G=0] defect."""
-  if is_verdict_pass(verdict_text):
-    return False
-  return "[CRITICAL" in (verdict_text or "").upper()
 
 CONTEXT_FULL = re.compile(
     r"context.?(length|window|size|limit)|maximum context|too many"
@@ -267,11 +209,67 @@ BAD_REQUEST = frozenset({
     "invalid_prompt",
 })
 
+def default_http_timeout(model_name: str) -> openai.Timeout:
+  """Selects stream-idle & request timeouts aligned with PLE's 30-min egress proxy.
+
+  Frontier reasoning models (`gemini-4-neon`, `claude-opus-5-5`, `gpt-6`, etc.)
+  can think silently for 5–15 minutes before emitting their first SSE chunk
+  (`docs/models.md`); fast-streaming local `deepseek-*` endpoints keep a shorter
+  read timeout to recover quickly from stalled sockets.
+  """
+  override = os.environ.get("MODEL_READ_TIMEOUT_SEC", "").strip()
+  if override:
+    try:
+      r_sec = max(60.0, float(override))
+      return openai.Timeout(max(r_sec + 300.0, 1800.0), connect=30.0, read=r_sec, write=180.0)
+    except ValueError:
+      pass
+  low = (model_name or "").lower()
+  if "deepseek-" in low:
+    return openai.Timeout(300.0, connect=30.0, read=240.0, write=120.0)
+  return openai.Timeout(1800.0, connect=30.0, read=1500.0, write=180.0)
+
+
+def sanitize_protocol_str(value: str) -> str:
+  """Strips NUL bytes and replaces unpaired UTF-16 surrogates to prevent malformed WS frames."""
+  if not value:
+    return ""
+  return value.replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
+
+
+def normalize_container_path(workdir: str, raw_path: str) -> str:
+  """Resolves `raw_path` against `workdir` while collapsing accidental `/filesystem/filesystem/` double-root prefixes."""
+  clean = sanitize_protocol_str(str(raw_path or "")).strip()
+  if not clean:
+    return ""
+  w_norm = posixpath.normpath(sanitize_protocol_str(workdir or "/") or "/")
+  if clean.startswith("/"):
+    resolved = posixpath.normpath(clean)
+  else:
+    rel = posixpath.normpath(clean)
+    if w_norm in ("/filesystem", "/app"):
+      root_tok = w_norm.lstrip("/")
+      if rel == root_tok:
+        resolved = w_norm
+      elif rel.startswith(root_tok + "/"):
+        resolved = posixpath.normpath("/" + rel)
+      else:
+        resolved = posixpath.normpath(posixpath.join(w_norm, rel))
+    else:
+      resolved = posixpath.normpath(posixpath.join(w_norm, rel))
+  for dup_root in ("/filesystem", "/app"):
+    if resolved == f"{dup_root}{dup_root}":
+      return dup_root
+    if resolved.startswith(f"{dup_root}{dup_root}/"):
+      return dup_root + resolved[len(dup_root) * 2 :]
+  return resolved
+
+
 client = openai.AsyncOpenAI(
     base_url=os.environ.get("MODEL_BASE_URL"),
     api_key=os.environ.get("MODEL_API_KEY") or "none",
     max_retries=0,
-    timeout=openai.Timeout(240.0, connect=30.0, read=180.0, write=120.0),
+    timeout=default_http_timeout(MODEL),
 )
 
 
@@ -732,9 +730,16 @@ class MCPServer(taskbridge.MCPClient):
     await self.initialize()
     self.tools = await self.list_tools()
 
-  async def call(self, name: str, arguments: dict[str, Any]) -> str:
+  async def call_with_images(
+      self,
+      name: str,
+      arguments: dict[str, Any],
+      *,
+      vision_supported: bool = True,
+  ) -> tuple[str, list[dict[str, str]]]:
     result = await self.call_tool(name, arguments)
-    parts = []
+    parts: list[str] = []
+    imgs: list[dict[str, str]] = []
     content = (
         result.get("content") if isinstance(result.get("content"), list) else []
     )
@@ -742,8 +747,41 @@ class MCPServer(taskbridge.MCPClient):
       kind = item.get("type") if isinstance(item, dict) else None
       if kind == "text":
         parts.append(str(item.get("text", "")))
+      elif kind == "image":
+        b64_data = str(item.get("data") or "").strip()
+        mime = str(item.get("mimeType") or "image/png").strip() or "image/png"
+        if b64_data and len(b64_data) <= 10_000_000:
+          lbl = f"mcp:{self.name}/{name}#{len(imgs) + 1}"
+          if vision_supported:
+            imgs.append({"label": lbl, "data_url": f"data:{mime};base64,{b64_data}"})
+            parts.append(f"[MCP visual frame `{lbl}` ({mime}) attached for inspection]")
+          else:
+            ocr_txt = await self._ocr_mcp_b64(b64_data, lbl)
+            parts.append(
+                f"[MCP image `{lbl}` ({mime}) OCR]:\n{ocr_txt}"
+                if ocr_txt
+                else f"[MCP image `{lbl}` ({mime}) received]"
+            )
+        else:
+          parts.append(f"[MCP image ({mime}) omitted: empty or >10MB]")
       elif kind == "resource":
-        parts.append(json.dumps(item.get("resource"))[:TOOL_RESULT_CHARS])
+        res_obj = item.get("resource") if isinstance(item.get("resource"), dict) else {}
+        r_mime = str(res_obj.get("mimeType") or "").strip()
+        r_blob = str(res_obj.get("blob") or "").strip()
+        if r_blob and r_mime.startswith("image/") and len(r_blob) <= 10_000_000:
+          lbl = f"mcp:{self.name}/{name}#res{len(imgs) + 1}"
+          if vision_supported:
+            imgs.append({"label": lbl, "data_url": f"data:{r_mime};base64,{r_blob}"})
+            parts.append(f"[MCP resource image `{lbl}` ({r_mime}) attached]")
+          else:
+            ocr_txt = await self._ocr_mcp_b64(r_blob, lbl)
+            parts.append(
+                f"[MCP resource image `{lbl}` ({r_mime}) OCR]:\n{ocr_txt}"
+                if ocr_txt
+                else f"[MCP resource image `{lbl}` ({r_mime})]"
+            )
+        else:
+          parts.append(json.dumps(item.get("resource"))[:TOOL_RESULT_CHARS])
       elif kind == "resource_link":
         parts.append(json.dumps(item)[:TOOL_RESULT_CHARS])
       else:
@@ -751,7 +789,22 @@ class MCPServer(taskbridge.MCPClient):
     if not parts and result.get("structuredContent") is not None:
       parts.append(json.dumps(result["structuredContent"]))
     text = "\n".join(parts) or "(no content)"
-    return f"error: {text}" if result.get("isError") else text
+    return (f"error: {text}" if result.get("isError") else text), imgs
+
+  async def _ocr_mcp_b64(self, b64_data: str, label: str) -> str:
+    try:
+      import base64 as _b64
+      import io as _io
+      from PIL import Image as _PILImage
+      raw = _b64.b64decode(b64_data)
+      pil_img = _PILImage.open(_io.BytesIO(raw))
+      return await vision_tools.ocr_pil_image(pil_img, cache_key=(label, 0, "mcp"))
+    except Exception:
+      return ""
+
+  async def call(self, name: str, arguments: dict[str, Any]) -> str:
+    txt, _ = await self.call_with_images(name, arguments, vision_supported=False)
+    return txt
 
 
 class Reply:
@@ -1680,11 +1733,7 @@ class RoleRunner:
     await self.session.usage(MODEL, in_tok, out_tok, cached)
 
   def _resolve_path(self, path: str) -> str:
-    return (
-        path
-        if path.startswith("/")
-        else posixpath.join(self.session.workdir, path)
-    )
+    return normalize_container_path(self.session.workdir, path)
 
   async def _maybe_offload(self, label: str, text: str) -> str:
     """Offloads very large outputs to `/tmp/ple_outputs/` to keep prompt lean."""
@@ -1900,7 +1949,13 @@ class RoleRunner:
           self.shared.setdefault("mcp_calls", []).append(name)
         self.shared.setdefault("mcp_all_used", set()).add(name.lower())
         norm_args = normalize_mcp_args(t.get("inputSchema") or {}, args)
-        out = await server.call(t["name"], norm_args)
+        vis_ok = bool(self.shared.get("vision_supported", True))
+        if hasattr(server, "call_with_images"):
+          out, mcp_imgs = await server.call_with_images(
+              t["name"], norm_args, vision_supported=vis_ok
+          )
+        else:
+          out, mcp_imgs = await server.call(t["name"], norm_args), []
         if re.search(
             r"validation error|invalid params|field required|missing required|unexpected keyword",
             out,
@@ -1911,26 +1966,36 @@ class RoleRunner:
               f"{out}\n[Expected inputSchema for `{name}`: {schema_str}"
               " — retry immediately with the exact required parameter names/types]"
           )
-        return await self._maybe_offload("mcp", out), []
+        return await self._maybe_offload("mcp", out), mcp_imgs
 
       if name == "mcp_find":
         return self._find_mcp(str(args.get("query", ""))), []
 
       if name == "bash":
+        cmd_str = sanitize_protocol_str(str(args.get("command") or ""))
+        if not cmd_str.strip():
+          return "error: command must be non-empty", []
         cap = int(self.session.limits.get("exec_timeout_sec") or 600)
         left = self.session.time_left()
         if left is not None:
           cap = min(cap, max(1, int(left - self.finish_margin)))
         res = await self.session.exec(
-            str(args["command"]),
+            cmd_str,
             taskbridge.positive_int(args.get("timeout_sec"), 300, cap),
         )
         note = " (timed out)" if res.get("timed_out") else ""
+        if res.get("truncated"):
+          note += (
+              " (output >100KB middle-truncated by container; redirect to"
+              " /tmp/ple_work/ file if full output is needed)"
+          )
         out = f"exit code {res['exit_code']}{note}\n{res['output'] or '(no output)'}"
         return await self._maybe_offload("bash", out), []
 
       if name == "read_file":
-        full = self._resolve_path(str(args["path"]))
+        full = self._resolve_path(str(args.get("path") or ""))
+        if not full:
+          return "error: path must be non-empty", []
         data = await self.session.read_file(full)
         is_img = (
             data.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF8"))
@@ -1989,19 +2054,36 @@ class RoleRunner:
       if name == "write_file":
         if self.read_only:
           return "error: verifier is read-only; do not write deliverables", []
-        full = self._resolve_path(str(args["path"]))
-        size = await self.session.write_file(
-            full, str(args["content"]), append=bool(args.get("append", False))
-        )
+        full = self._resolve_path(str(args.get("path") or ""))
+        if not full:
+          return "error: path must be non-empty", []
+        content_clean = sanitize_protocol_str(str(args.get("content") or ""))
+        raw_bytes = content_clean.encode("utf-8")
+        chunk_cap = 9_000_000  # stay safely under protocol's 10 MB max_write_bytes frame cap
+        base_append = bool(args.get("append", False))
+        if len(raw_bytes) <= chunk_cap:
+          size = await self.session.write_file(full, content_clean, append=base_append)
+        else:
+          size = 0
+          # Split along UTF-8 character boundaries by slicing content_clean in safe char chunks
+          char_step = 2_200_000
+          for c_idx in range(0, len(content_clean), char_step):
+            size = await self.session.write_file(
+                full,
+                content_clean[c_idx : c_idx + char_step],
+                append=(base_append if c_idx == 0 else True),
+            )
         return f"{full} now holds {size} bytes", []
 
       if name == "edit_file":
         if self.read_only:
           return "error: verifier is read-only; do not edit deliverables", []
-        full = self._resolve_path(str(args["path"]))
+        full = self._resolve_path(str(args.get("path") or ""))
+        if not full:
+          return "error: path must be non-empty", []
         text = (await self.session.read_file(full)).decode("utf-8")
-        old_text = str(args["old_text"])
-        new_text = str(args["new_text"])
+        old_text = sanitize_protocol_str(str(args.get("old_text") or ""))
+        new_text = sanitize_protocol_str(str(args.get("new_text") or ""))
         replace_all = bool(args.get("replace_all", False))
         count = text.count(old_text) if old_text else 0
         if count == 0:
@@ -2808,13 +2890,15 @@ class PLEApexHarness:
     prior_verdict = ""
     last_audit_md = ""
     total_audit_fails = 0
+    audit_unavailable = False
     if is_nontrivial and (ENABLE_AUDIT_GATE or ENABLE_VERIFIER):
       round_idx = 0
       max_rounds = max(1, MAX_VERIFY_ROUNDS)
       while round_idx < max_rounds:
-        audit_ok, changed_files, audit_md = True, [], ""
+        audit_ok, changed_files, audit_md = None, [], ""
         if ENABLE_AUDIT_GATE:
-          for audit_try in range(2):
+          # Allow two repairs, then check the latest files before taking any rollback action.
+          for audit_try in range(3):
             audit_ok, changed_files, audit_md = (
                 await audit_tools.run_deterministic_audit(
                     self.session,
@@ -2823,6 +2907,11 @@ class PLEApexHarness:
                     read_files=self.shared_state.get("read_files"),
                 )
             )
+            if audit_ok is None:
+              audit_unavailable = True
+              last_audit_md = audit_md
+              await self.session.log(f"audit round {round_idx + 1}.{audit_try + 1}: unavailable | {audit_md}")
+              break
             if not audit_ok:
               total_audit_fails += 1
             uninspected_mcp = (
@@ -2855,7 +2944,7 @@ class PLEApexHarness:
                   has_clean_snapshot = True
               break
             left = self.session.time_left()
-            if left is not None and left < finish_margin + 120:
+            if audit_try == 2 or (left is not None and left < finish_margin + 120):
               break
             self.shared_state["phase"] = "FIX"
             audit_try_before = worker.tool_call_count
@@ -2885,7 +2974,7 @@ class PLEApexHarness:
             )
             if worker.tool_call_count == audit_try_before:
               break
-          if not audit_ok and has_clean_snapshot:
+          if audit_ok is False and has_clean_snapshot:
             restored = await audit_tools.restore_deliverables(self.session)
             await self.session.log(
                 f"ratchet: restored {restored} clean deliverable file(s) after failed fix audit"
@@ -2896,7 +2985,7 @@ class PLEApexHarness:
           break
         missing_primary = (
             ENABLE_AUDIT_GATE
-            and not audit_ok
+            and audit_ok is False
             and (
                 "NO DELIVERABLE FILES" in audit_md
                 or "MISSING REQUIRED DELIVERABLE PATH" in audit_md
@@ -3044,7 +3133,7 @@ class PLEApexHarness:
             pg.on_verifier_round(round_idx, passed=True)
           if og is not None:
             og.ingest_verifier_verdict(round_idx, verdict_clean)
-          if rl_ctrl is not None and rl_ver_dec is not None:
+          if rl_ctrl is not None and rl_ver_dec is not None and audit_ok is not None:
             c_rat = (
                 self.tracker.total.cached_tokens / max(1, self.tracker.total.input_tokens)
             )
@@ -3220,6 +3309,7 @@ class PLEApexHarness:
               or summary
           )
         # Final quick deterministic integrity check after worker fixes
+        post_ok = None
         if ENABLE_AUDIT_GATE:
           post_ok, post_changed, post_md = await audit_tools.run_deterministic_audit(
               self.session,
@@ -3227,6 +3317,9 @@ class PLEApexHarness:
               self.shared_state.get("mcp_calls", []),
               read_files=self.shared_state.get("read_files"),
           )
+          last_audit_md = post_md
+          if post_ok is None:
+            audit_unavailable = True
           await self.session.log(
               f"post-fix audit round {round_idx + 1}: ok={post_ok}"
               + ("" if post_ok else f" | {post_md.splitlines()[-1][:300]}")
@@ -3234,7 +3327,7 @@ class PLEApexHarness:
           if post_ok and post_changed:
             if await audit_tools.snapshot_deliverables(self.session, post_changed):
               has_clean_snapshot = True
-          elif not post_ok and (self.session.time_left() or 9999) > finish_margin + 120:
+          elif post_ok is False and (self.session.time_left() or 9999) > finish_margin + 120:
             worker.append_user(
                 "Post-fix deterministic deliverable check FAILED:\n\n"
                 f"{post_md}\n\nRepair immediately (re-run your generator so ZIP/files"
@@ -3246,33 +3339,36 @@ class PLEApexHarness:
                 )
                 or summary
             )
-            final_ok, final_changed, _ = await audit_tools.run_deterministic_audit(
+            post_ok, final_changed, last_audit_md = await audit_tools.run_deterministic_audit(
                 self.session,
                 baseline_ts,
                 self.shared_state.get("mcp_calls", []),
                 read_files=self.shared_state.get("read_files"),
             )
-            if final_ok and final_changed:
+            if post_ok is None:
+              audit_unavailable = True
+              await self.session.log(f"post-repair audit unavailable | {last_audit_md}")
+            elif post_ok and final_changed:
               if await audit_tools.snapshot_deliverables(self.session, final_changed):
                 has_clean_snapshot = True
-            elif not final_ok and has_clean_snapshot:
+            elif post_ok is False and has_clean_snapshot:
               restored = await audit_tools.restore_deliverables(self.session)
               await self.session.log(
                   f"ratchet: restored {restored} clean deliverable file(s) after post-fix regression"
               )
-          elif not post_ok and has_clean_snapshot:
+          elif post_ok is False and has_clean_snapshot:
             restored = await audit_tools.restore_deliverables(self.session)
             await self.session.log(
                 f"ratchet: restored {restored} clean deliverable file(s) before exit"
             )
-        if rl_ctrl is not None and rl_fix_dec is not None:
+        if rl_ctrl is not None and rl_fix_dec is not None and post_ok is not None:
           c_rat_fix = (
               self.tracker.total.cached_tokens / max(1, self.tracker.total.input_tokens)
           )
           rl_ctrl.observe_round_outcome(
               rl_fix_dec,
-              post_audit_ok=(post_ok if ENABLE_AUDIT_GATE else True),
-              verifier_converged=(not verdict_has_critical(verdict_clean)),
+              post_audit_ok=post_ok,
+              verifier_converged=False,  # The fix has not yet passed a fresh verifier round.
               cache_hit_ratio=c_rat_fix,
               round_cost_norm=(self.tracker.total.cost_usd - round_cost_before) / model_cost_scale,
           )
@@ -3308,7 +3404,7 @@ class PLEApexHarness:
       ontology_graph.update_population_priors_online(
           total_calls=self.tracker.total.calls,
           compactions=(mg.compactions_anchored if mg is not None else 0),
-          audit_fails=total_audit_fails,
+          audit_fails=None if audit_unavailable else total_audit_fails,
           had_verifier_crit=any(
               ag.role == "verifier" and ag.verdict == "FIX_REQUIRED"
               for ag in og.agents.values()

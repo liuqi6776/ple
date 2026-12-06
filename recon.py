@@ -42,7 +42,7 @@ root_paths = [cand for _, cand in roots]
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".cache", "site-packages", ".apps_data"}
 REV_PAT = re.compile(r"(task\.md|readme\.md|rev[\s._-]*\d+|addend|supersed|correspond|email|comment|markup|rfi|submittal|final|issued|revision|\.eml$)", re.I)
 SUPERSEDED_PAT = re.compile(r"(supersed|cancel+ed|obsolete|void(?:ed)?|archive[ds]?|do[\s._-]*not[\s._-]*use)", re.I)
-CORPUS_EXTS = {".pdf", ".docx", ".doc", ".xlsx", ".xlsm", ".xls", ".csv", ".dxf", ".eml", ".md", ".txt", ".json", ".ifc", ".sec"}
+CORPUS_EXTS = {".pdf", ".docx", ".doc", ".xlsx", ".xlsm", ".xls", ".csv", ".dxf", ".dwg", ".fcstd", ".eml", ".md", ".txt", ".json", ".yaml", ".yml", ".xml", ".html", ".htm", ".pptx", ".ifc", ".sec", ".cc", ".idf", ".inp", ".png", ".jpg", ".jpeg", ".gif", ".webp"}
 
 files = []
 snapshot = {}
@@ -77,7 +77,7 @@ for root in root_paths:
             snapshot[rpath] = [size, mtime]
             ext = os.path.splitext(fname)[1].lower() or "(noext)"
             ext_counts[ext] = ext_counts.get(ext, 0) + 1
-            if len(files) < 260:
+            if len(files) < 360:
                 files.append((fpath, size))
             norm_fp = fpath.replace("\\", "/").lower()
             if ("/templates/" in norm_fp or "/template/" in norm_fp) and ext in (".xlsx", ".xlsm", ".json", ".dxf", ".csv") and len(template_files) < 25:
@@ -86,10 +86,10 @@ for root in root_paths:
                 brief_files.append(fpath)
             if ext in CORPUS_EXTS and "/output/" not in norm_fp and "/.helpers_cache/" not in norm_fp:
                 if SUPERSEDED_PAT.search(fpath):
-                    if len(superseded_files) < 80:
+                    if len(superseded_files) < 100:
                         superseded_files.append(fpath)
                 else:
-                    if len(active_corpus) < 200:
+                    if len(active_corpus) < 350:
                         active_corpus.append(fpath)
             if REV_PAT.search(fpath) and len(flagged_files) < 60:
                 flagged_files.append(fpath)
@@ -235,9 +235,9 @@ except Exception:
 
 py_pkgs = {}
 for pkg in [
-    "numpy", "scipy", "pandas", "sympy", "openpyxl", "docx", "fitz",
-    "pdfplumber", "pypdf", "PIL", "matplotlib", "ezdxf", "ifcopenshell",
-    "shapely", "trimesh", "networkx", "cvxpy", "pulp", "ortools", "pint",
+    "numpy", "scipy", "pandas", "sympy", "openpyxl", "docx", "pptx", "fitz",
+    "pdfplumber", "pypdf", "PIL", "matplotlib", "ezdxf", "ifcopenshell", "FreeCAD",
+    "shapely", "trimesh", "networkx", "cvxpy", "pulp", "ortools", "pint", "bs4", "lxml", "yaml",
 ]:
     try:
         __import__(pkg)
@@ -249,6 +249,7 @@ cli_tools = {}
 for tool in [
     "python3", "libreoffice", "soffice", "pdftoppm", "pdftotext", "pdfinfo",
     "gs", "zip", "unzip", "gcc", "g++", "gmsh", "octave", "openfoam",
+    "freecadcmd", "freecad", "dwg2dxf", "dwgread", "odafileconverter", "openscad",
 ]:
     p = shutil.which(tool)
     if p:
@@ -347,6 +348,14 @@ async def run_recon(
   if ".pdf" in ext_counts:
     tool_hints.append(
         "Use `search_documents(query)` + `inspect_pdf_vectors(path, page)` to extract exact `[x0,y0,x1,y1]` text/table/redline boxes before cropping with `inspect_pdf_pages`."
+    )
+  if ".dwg" in ext_counts:
+    tool_hints.append(
+        "For AutoCAD `.dwg` binaries, convert via `dwg2dxf`/`odafileconverter`/`dwgread` if installed in CLI tools, or cross-check companion plotted PDFs/DXFs."
+    )
+  if ".fcstd" in ext_counts or "freecadcmd" in cli_tools or "FreeCAD" in py_pkgs:
+    tool_hints.append(
+        "For FreeCAD `.FCStd` 3D models, run headless `freecadcmd` / `FreeCAD` Python scripts calling `doc.recompute()` before `doc.saveAs(...)` so BRep `.brp` shapes populate inside the `.FCStd` archive."
     )
   if tool_hints:
     lines.append("- **Recommended Specialized Tools**: " + " ".join(tool_hints))

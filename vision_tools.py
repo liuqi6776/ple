@@ -134,11 +134,24 @@ EXCEL_ERRORS = frozenset({
 
 
 def _resolve(session: taskbridge.Session, path: str) -> str:
-  return (
-      path
-      if path.startswith("/")
-      else posixpath.join(session.workdir, path)
-  )
+  clean = str(path or "").replace("\x00", "").encode("utf-8", "replace").decode("utf-8").strip()
+  if not clean:
+    return ""
+  w_norm = posixpath.normpath(str(getattr(session, "workdir", "/") or "/"))
+  if clean.startswith("/"):
+    resolved = posixpath.normpath(clean)
+  else:
+    rel = posixpath.normpath(clean)
+    if w_norm in ("/filesystem", "/app") and (rel == w_norm.lstrip("/") or rel.startswith(w_norm.lstrip("/") + "/")):
+      resolved = posixpath.normpath("/" + rel)
+    else:
+      resolved = posixpath.normpath(posixpath.join(w_norm, rel))
+  for dup_root in ("/filesystem", "/app"):
+    if resolved == f"{dup_root}{dup_root}":
+      return dup_root
+    if resolved.startswith(f"{dup_root}{dup_root}/"):
+      return dup_root + resolved[len(dup_root) * 2 :]
+  return resolved
 
 
 def _parse_pages(spec: str, total_pages: int) -> list[int]:

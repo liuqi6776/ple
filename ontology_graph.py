@@ -35,9 +35,87 @@ from dataclasses import dataclass, field
 import json
 import math
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import taskbridge
+if TYPE_CHECKING:
+  import taskbridge
+
+
+_FINDING_TAG = re.compile(
+    r"^\s*(?:(?:[-*+•]|\d+[.)])\s*)?(?:\*\*|__|`)*"
+    r"\[(CRITICAL|OPTIMIZATION|MINOR)\b[^\]]*\]",
+    re.I,
+)
+_VERDICT_HEADER = re.compile(r"(?:VERDICT\s*:\s*)?(PASS|FIX_REQUIRED)[.!]?", re.I)
+_REVIEW_SUMMARY = re.compile(r"(?:audit|verification|validation|checks?) summary:?", re.I)
+_SUMMARY_FIELD = re.compile(r"^(?:[-*•]\s*)?(?:\*\*)?[\w /()\-]{1,60}:(?:\*\*)?\s*\S")
+_VERIFIED_NOTE = re.compile(
+    r"^[\w /()\-]{1,60} (?:was|were|has been|have been) (?:independently )?"
+    r"(?:verified|validated|confirmed)\b", re.I,
+)
+_UNRESOLVED_NOTE = re.compile(
+    r"\b(?:absent|missing|unresolved|failed|fix_required|not (?:found|delivered)|does not exist)\b",
+    re.I,
+)
+
+
+def _verdict_header(line: str) -> str:
+  clean = line.replace("**", "").replace("`", "").strip("*_#> ")
+  match = _VERDICT_HEADER.fullmatch(clean)
+  return match[1].upper() if match else ""
+
+
+def _minor_findings_only(lines: list[str]) -> bool:
+  found_minor = False
+  in_summary = False
+  for line in lines:
+    tag = _FINDING_TAG.match(line)
+    if tag:
+      if tag[1].upper() != "MINOR" or not line[tag.end():].strip(" *`_:."):
+        return False
+      found_minor = True
+    elif found_minor and _REVIEW_SUMMARY.fullmatch(line.strip("*_# ")):
+      in_summary = True
+    elif (not found_minor or _UNRESOLVED_NOTE.search(line)
+          or not (_VERIFIED_NOTE.match(line) or (in_summary and _SUMMARY_FIELD.match(line)))):
+      return False
+  return found_minor
+
+
+def is_verdict_pass(verdict_text: str) -> bool:
+  """Interprets the verifier's first-line verdict and explicit severity items."""
+  lines = [line.strip() for line in (verdict_text or "").splitlines() if line.strip()]
+  if not lines:
+    return False
+  header = _verdict_header(lines[0])
+  upper = verdict_text.upper()
+  if header == "FIX_REQUIRED":
+    # A cosmetic-only review may stop. A missing label or an empty review
+    # leaves the explicit fix request in force.
+    return ("[CRITICAL" not in upper and "[OPTIMIZATION" not in upper
+            and _minor_findings_only(lines[1:]))
+  tags = [_FINDING_TAG.match(line) for line in lines[1:]]
+  if any(tag and tag[1].upper() != "MINOR" for tag in tags):
+    return False
+  if header:
+    return not any(_verdict_header(line) == "FIX_REQUIRED" for line in lines[1:])
+  # Legacy verifiers sometimes omitted the header. Keep their recognizable
+  # summaries, while preserving any actionable finding recorded alongside.
+  if any(token in upper for token in ("FIX_REQUIRED", "[CRITICAL", "[OPTIMIZATION")):
+    return False
+  return any(phrase in upper for phrase in (
+      "ALL 5 GATES PASS", "ALL GATES PASS", "ZERO CONFIRMED DEFECTS",
+      "NO CRITICAL OR MAJOR", "PRIOR FINDINGS — RESOLVED", "PRIOR FINDINGS - RESOLVED",
+  ))
+
+
+def verdict_has_critical(verdict_text: str) -> bool:
+  """Only an active critical item can unlock an additional verification round."""
+  for line in (verdict_text or "").splitlines():
+    tag = _FINDING_TAG.match(line)
+    if tag and tag[1].upper() == "CRITICAL":
+      return True
+  return False
 
 
 # Calibrated across N = 214 real PLE trajectories (55 Dev runs), and updated
@@ -63,7 +141,7 @@ def update_population_priors_online(
     *,
     total_calls: int,
     compactions: int = 0,
-    audit_fails: int = 0,
+    audit_fails: int | None = 0,
     had_verifier_crit: bool = False,
     had_epistemic_split: bool = False,
 ) -> dict[str, float]:
@@ -88,8 +166,9 @@ def update_population_priors_online(
   POPULATION_TRAJECTORY_PRIORS["n_population"] = n_new
   POPULATION_TRAJECTORY_PRIORS["calls_mean"] = round(mu_new, 2)
   POPULATION_TRAJECTORY_PRIORS["calls_std"] = round(std_new, 2)
-  POPULATION_TRAJECTORY_PRIORS["audit_fail_once_rate"] = _conj_rate("audit_fail_once_rate", audit_fails >= 1)
-  POPULATION_TRAJECTORY_PRIORS["audit_fail_repeat_rate"] = _conj_rate("audit_fail_repeat_rate", audit_fails >= 2)
+  if audit_fails is not None:
+    POPULATION_TRAJECTORY_PRIORS["audit_fail_once_rate"] = _conj_rate("audit_fail_once_rate", audit_fails >= 1)
+    POPULATION_TRAJECTORY_PRIORS["audit_fail_repeat_rate"] = _conj_rate("audit_fail_repeat_rate", audit_fails >= 2)
   POPULATION_TRAJECTORY_PRIORS["compaction_once_rate"] = _conj_rate("compaction_once_rate", compactions >= 1)
   POPULATION_TRAJECTORY_PRIORS["compaction_heavy_rate"] = _conj_rate("compaction_heavy_rate", compactions >= 3)
   POPULATION_TRAJECTORY_PRIORS["verifier_crit_rate"] = _conj_rate("verifier_crit_rate", had_verifier_crit)
@@ -605,7 +684,7 @@ class OntologyAgentGraph:
         agent_id=vid,
         role="verifier",
         scope="sandboxed_red_team_audit",
-        verdict="PASS" if "VERDICT: PASS" in verdict_text[:120].upper() else "FIX_REQUIRED",
+        verdict="PASS" if is_verdict_pass(verdict_text) else "FIX_REQUIRED",
     )
     self._add_edge(vid, "audits", "worker")
     self.last_round_splits.clear()

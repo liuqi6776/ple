@@ -28,7 +28,7 @@ import taskbridge
 
 _WRITE_PATH_RE = re.compile(
     r"(?:write|save|deliver|place|put|store|package|export|output)[^.\n]{0,80}?"
-    r"((?:/filesystem|/app)/[A-Za-z0-9_.\-/]+\.(?:zip|docx|xlsx|xlsm|pdf|ifc|dxf|json|csv|md|py|txt))",
+    r"((?:/filesystem|/app)/[A-Za-z0-9_.\-/]+\.(?:zip|docx|xlsx|xlsm|pptx|pdf|ifc|dxf|fcstd|json|csv|md|html|htm|yaml|yml|xml|py|txt))",
     re.I,
 )
 _INPUT_PATH_HINTS = ("/project/", "/library/", "/standards/", "/templates/", "template", "/archive/", "/superseded/")
@@ -666,6 +666,29 @@ def _audit_dxf(raw_bytes, label):
         return "", [f"INVALID DXF {label}: {exc}"]
 
 
+def _audit_fcstd(raw_bytes, label):
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as fzf:
+            fnames = fzf.namelist()
+            if "Document.xml" not in fnames:
+                return "", [f"INVALID FREECAD .FCStd {label} (missing Document.xml)"]
+            dxml = ET.fromstring(fzf.read("Document.xml"))
+            objs = list(dxml.findall(".//Objects/Object"))
+            brp_cnt = sum(
+                1 for i in fzf.infolist()
+                if i.filename.lower().endswith((".brp", ".brep")) and i.file_size > 0
+            )
+        if not objs:
+            return "", [f"EMPTY FREECAD .FCStd {label} (0 objects in Document.xml)"]
+        if brp_cnt == 0:
+            return "", [
+                f"EMPTY FREECAD GEOMETRY in {label} ({len(objs)} object(s) in Document.xml, 0 non-empty .brp BRep shapes — call `doc.recompute()` before saving!)"
+            ]
+        return f"{os.path.basename(str(label).split('::')[-1])}(fcstd:{len(objs)}objs,{brp_cnt}brp)", []
+    except Exception as exc:
+        return "", [f"INVALID FREECAD .FCStd {label}: {exc}"]
+
+
 def _audit_json_bytes(raw_bytes, label):
     try:
         obj = json.loads(raw_bytes.decode("utf-8-sig", errors="replace"))
@@ -777,6 +800,16 @@ for ep in expected_paths:
     elif os.path.getsize(ep) == 0:
         issues.append(f"ZERO-BYTE REQUIRED DELIVERABLE PATH: {ep}")
 
+for item in changed:
+    p_norm = item["path"].replace("\\", "/")
+    for dup_r in ("/filesystem/filesystem/", "/app/app/"):
+        if p_norm.startswith(dup_r):
+            root_seg = dup_r.strip("/").split("/")[0]
+            fixed_p = f"/{root_seg}/{p_norm[len(dup_r):]}"
+            issues.append(
+                f"DOUBLE-ROOT PATH TRAP DETECTED: `{item['path']}` was written under a duplicated workdir prefix — write/move it to `{fixed_p}` so the grader finds it!"
+            )
+
 for item in changed[:80]:
     p = item["path"]
     sz = item["size"]
@@ -848,6 +881,11 @@ for item in changed[:80]:
                             issues.extend(derrs)
                             if dnote:
                                 member_notes.append(dnote)
+                        elif mext == ".fcstd":
+                            fnote, ferrs = _audit_fcstd(raw_b, mlabel)
+                            issues.extend(ferrs)
+                            if fnote:
+                                member_notes.append(fnote)
                         elif mext == ".json":
                             jnote, jerrs = _audit_json_bytes(raw_b, mlabel)
                             issues.extend(jerrs)
@@ -1009,10 +1047,21 @@ for item in changed[:80]:
         except Exception as exc:
             issues.append(f"INVALID DOCX {p}: {exc}")
 
+    elif ext == ".fcstd":
+        try:
+            with open(p, "rb") as fh:
+                raw_b = fh.read()
+            fnote, ferrs = _audit_fcstd(raw_b, p)
+            issues.extend(ferrs)
+            if fnote:
+                details.append(f"FCSTD `{p}` ({sz}B): {fnote}")
+        except Exception as exc:
+            issues.append(f"FCSTD READ ERROR {p}: {exc}")
+
 # Stale deliverable detection: flag if a generator/builder script in /tmp/ple_work/
 # was modified AFTER the primary deliverable file without re-running it.
 READONLY_SCRIPT_PAT = re.compile(r"(audit|verify|check|inspect|scan|test|parse|extract|explore|read)", re.I)
-WRITE_SCRIPT_PAT = re.compile(r"(ZipFile|zipfile|\.save\(|to_csv|to_excel|Document\(|ifcopenshell|ezdxf\.new|submission\.zip|write_text|open\([^)]*['\"]w)", re.I)
+WRITE_SCRIPT_PAT = re.compile(r"(ZipFile|zipfile|\.save\(|saveAs\(|saveCopy\(|FreeCAD|to_csv|to_excel|json\.dump|Document\(|ifcopenshell|ezdxf\.new|submission\.zip|write_text|open\([^)]*['\"]w)", re.I)
 gen_scripts = []
 ple_work_files = []
 if os.path.isdir("/tmp/ple_work"):
@@ -1025,14 +1074,14 @@ if os.path.isdir("/tmp/ple_work"):
             bn = os.path.basename(sp)
             src_head = open(sp, "r", encoding="utf-8", errors="ignore").read(40000)
             # Also harvest any corpus filenames referenced inside worker's Python scripts!
-            for tok in re.findall(r"[\w\-. ()]+\.(?:pdf|docx|doc|xlsx|xlsm|xls|csv|dxf|eml|md|txt|json|ifc|sec)", src_head, re.I):
+            for tok in re.findall(r"[\w\-. ()]+\.(?:pdf|docx|doc|xlsx|xlsm|xls|csv|dxf|dwg|fcstd|eml|md|txt|json|yaml|yml|xml|html|htm|pptx|ifc|sec|cc|idf|inp)", src_head, re.I):
                 read_tokens.add(tok.strip().lower())
             if not READONLY_SCRIPT_PAT.search(bn) and WRITE_SCRIPT_PAT.search(src_head):
                 gen_scripts.append((sp, st.st_mtime, bn))
         except Exception:
             pass
 
-deliverable_exts = {".zip", ".xlsx", ".xlsm", ".docx", ".pdf", ".ifc", ".dxf"}
+deliverable_exts = {".zip", ".xlsx", ".xlsm", ".docx", ".pdf", ".ifc", ".dxf", ".fcstd", ".csv", ".json", ".md", ".pptx"}
 primary_delivs = [
     item for item in changed
     if os.path.splitext(item["path"])[1].lower() in deliverable_exts
@@ -1092,11 +1141,11 @@ async def run_deterministic_audit(
     baseline_ts: int,
     mcp_actions_taken: list[str],
     read_files: list[str] | set[str] | None = None,
-) -> tuple[bool, list[dict[str, Any]], str]:
+) -> tuple[bool | None, list[dict[str, Any]], str]:
   """Audits all created/modified files in task container without modifying them.
 
   Returns:
-    `(passed, changed_files, report_markdown)`
+    `(passed, changed_files, report_markdown)`. None means no valid audit was observed.
   """
   roots = []
   for r in (session.workdir, "/app", "/filesystem"):
@@ -1138,21 +1187,29 @@ async def run_deterministic_audit(
       f" <<'__PLE_AUDIT_EOF__'\n"
       f"{payload}\n__PLE_AUDIT_EOF__"
   )
-  try:
-    res = await session.exec(cmd, timeout_sec=60)
-  except (taskbridge.TaskError, Exception) as exc:
-    await session.log(f"audit failed: {exc}")
-    return True, [], f"(deterministic audit unavailable: {exc})"
-
-  if res.get("exit_code") != 0 or not res.get("output"):
-    await session.log(f"audit non-zero ({res.get('exit_code')})")
-    return True, [], "(deterministic audit returned non-zero)"
-
-  try:
-    raw = res["output"].strip()
-    data = json.loads(raw[raw.find("{") :])
-  except ValueError:
-    return True, [], "(deterministic audit output unparseable)"
+  for attempt in range(2):
+    try:
+      res = await session.exec(cmd, timeout_sec=60)
+      if res.get("exit_code") != 0:
+        raise ValueError(f"audit exit code {res.get('exit_code')}")
+      raw = res.get("output") or ""
+      data = json.loads(raw[raw.index("{"):])
+      if not isinstance(data, dict) or not all(
+          isinstance(data.get(k), list) for k in ("changed", "issues", "details")
+      ):
+        raise ValueError("incomplete audit report")
+      if any(not isinstance(f, dict) or not {"status", "path", "size"} <= f.keys()
+             for f in data["changed"]):
+        raise ValueError("invalid file record in audit report")
+      break
+    except taskbridge.Cancelled:
+      raise
+    except Exception as exc:
+      reason = f"(deterministic audit unavailable: {exc})"
+      await session.log(f"audit attempt {attempt + 1}: {reason}")
+      left = session.time_left()
+      if attempt == 1 or (left is not None and left < 120):
+        return None, [], reason
 
   changed = data.get("changed") or []
   issues = data.get("issues") or []

@@ -1,8 +1,8 @@
-# PLE-Apex (`v3.8`)
+# PLE-Apex (`v3.9`)
 
 **PLE-Apex** is an open-source, domain-agnostic autonomous agent harness built for the **Google — Agent Harness on Physical-Engineering's Last Exam (PLE)** competition.
 
-It combines Phase 0 deterministic workspace/template/MCP reconnaissance, parallel read-only specialist sub-agents (`delegate_subagents`), multimodal CAD/PDF/Office/3D-IFC engineering tooling with offline `RapidOCR`, model-aware cache-preserving context management (`EngineeringMemoryGraph`), `finish=length` anti-overthinking micro-step recovery, multi-app enterprise MCP coverage verification, an **online Domain-Ontology & Population-Rarity Cybernetic Verification Pipeline** (`ontology_graph.py` + deterministic template/table-purity/live-formula/tabular-physics audit gates + sandboxed Red-Team Verifier + dynamic `Referee Specialist` arbitration), and an **Offline Pessimistic Contextual RL + Online Intrinsic-Reward Bandit Controller** (`rl_policy.py`, fitted on `N = 223` real PLE trajectories).
+It combines Phase 0 deterministic workspace/template/MCP reconnaissance (`350`-file active corpus cap covering `.dwg`, `.FCStd`, `.html`, `.cc`, `.ifc`, `.dxf`, `.xlsx`, `.pdf`), parallel read-only specialist sub-agents (`delegate_subagents`), multimodal CAD/PDF/Office/3D-IFC/FreeCAD & MCP-image engineering tooling with offline `RapidOCR`, model-aware 1500s/1800s silent-thinking stream resilience & cache-preserving context management (`EngineeringMemoryGraph`), `finish=length` anti-overthinking micro-step recovery, zero-malformed-frame protocol & double-root path guards, multi-app enterprise MCP coverage verification, an **online Domain-Ontology & Population-Rarity Cybernetic Verification Pipeline** (`ontology_graph.py` + deterministic template/table-purity/live-formula/tabular-physics/FreeCAD audit gates + sandboxed Red-Team Verifier + dynamic `Referee Specialist` arbitration), and an **Offline Pessimistic Contextual RL + Online Intrinsic-Reward Bandit Controller** (`rl_policy.py`, fitted on `N = 223` real PLE trajectories).
 
 ---
 
