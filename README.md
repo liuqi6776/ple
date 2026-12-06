@@ -1,8 +1,8 @@
-# PLE-Apex (`v3.9`)
+# PLE-Apex (`v4.0`)
 
 **PLE-Apex** is an open-source, domain-agnostic autonomous agent harness built for the **Google — Agent Harness on Physical-Engineering's Last Exam (PLE)** competition.
 
-It combines Phase 0 deterministic workspace/template/MCP reconnaissance (`350`-file active corpus cap covering `.dwg`, `.FCStd`, `.html`, `.cc`, `.ifc`, `.dxf`, `.xlsx`, `.pdf`), parallel read-only specialist sub-agents (`delegate_subagents`), multimodal CAD/PDF/Office/3D-IFC/FreeCAD & MCP-image engineering tooling with offline `RapidOCR`, model-aware 1500s/1800s silent-thinking stream resilience & cache-preserving context management (`EngineeringMemoryGraph`), `finish=length` anti-overthinking micro-step recovery, zero-malformed-frame protocol & double-root path guards, multi-app enterprise MCP coverage verification, an **online Domain-Ontology & Population-Rarity Cybernetic Verification Pipeline** (`ontology_graph.py` + deterministic template/table-purity/live-formula/tabular-physics/FreeCAD audit gates + sandboxed Red-Team Verifier + dynamic `Referee Specialist` arbitration), and an **Offline Pessimistic Contextual RL + Online Intrinsic-Reward Bandit Controller** (`rl_policy.py`, fitted on `N = 223` real PLE trajectories).
+It combines Phase 0 deterministic workspace/template/MCP reconnaissance (`350`-file active corpus cap covering `.dwg`, `.FCStd`, `.html`, `.cc`, `.ifc`, `.dxf`, `.xlsx`, `.pdf`), parallel read-only specialist sub-agents (`delegate_subagents`), multimodal CAD/PDF/Office/3D-IFC/FreeCAD & MCP-image engineering tooling with offline `RapidOCR`, model-aware 1500s/1800s silent-thinking stream resilience & cache-preserving context management (`EngineeringMemoryGraph`), `finish=length` anti-overthinking micro-step recovery, zero-malformed-frame protocol & double-root path guards, multi-app enterprise MCP coverage verification, a **Beyond-Graph Ontology & Population-Rarity Cybernetic Verification Pipeline** (`ontology_graph.py`: 14 physical priors + **Cellular Sheaf Cross-File Coboundary** + **Dimensional/Algebraic Conservation Laws** + **Polytope Dual Slack-Spectrum** + deterministic audit gates + sandboxed Red-Team Verifier + dynamic `Referee Specialist` arbitration), and an **Offline Pessimistic Contextual RL + `RRSI` Temporal Annealing & $L_1$ Pruner Controller** (`rl_policy.py`, fitted on `N = 223` real PLE trajectories).
 
 ---
 
@@ -15,8 +15,8 @@ It combines Phase 0 deterministic workspace/template/MCP reconnaissance (`350`-f
 | `recon.py` | Phase 0 deterministic filesystem, `templates/` & `task.md` schema, scanned-PDF, toolchain & MCP reconnaissance |
 | `pareto_ctrl.py` | Fixed-price USD telemetry, peak/adaptive `reasoning_effort` routing, and prompt-cache management |
 | `memory_graph.py` | Silent `EngineeringMemoryGraph` tracking active/superseded docs, temporal facts & stale archives across compactions |
-| `ontology_graph.py` | Online coupled Domain-Ontology (14 physical priors), `N=214+` Bayesian Trajectory Rarity & `Referee` controller |
-| `rl_policy.py` | Task-deconfounded Offline Pessimistic Contextual RL (`A_LCB`) + Online Sherman-Morrison Intrinsic-Reward Bandit |
+| `ontology_graph.py` | Beyond-Graph Ontology: 14 physical priors, Cellular Sheaf coboundary, Algebraic conservation laws, Polytope slack-spectrum, `N=214+` Bayesian rarity & `Referee` controller |
+| `rl_policy.py` | Task-deconfounded Offline Pessimistic Contextual RL (`A_LCB`) + `RRSI` Temporal Annealing & $L_1$ Pruner Rollback + Online Sherman-Morrison Bandit |
 | `vision_tools.py` | Multimodal PDF/image rendering, offline `RapidOCR`, PDF vector extraction, Office/DXF/Email & 3D IFC4 clash auditing |
 | `audit_tools.py` | Deterministic pre-verification audit gate: target-path, stale-ZIP, template schema, table purity, XLSX formula & register checks |
 | `prompts.py` | Domain-agnostic engineering, 4-point governance/citation gate, benchmark calibration & sandboxed verifier/referee protocols |

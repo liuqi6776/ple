@@ -2,7 +2,7 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 
-"""Offline Pessimistic Contextual RL + Online Intrinsic-Reward Bandit (`PLE-Apex v3.8`).
+"""Offline Pessimistic Contextual RL + RRSI Temporal Annealing & Pruner (`PLE-Apex v4.0`).
 
 Models multi-round cybernetic harness control as a Contextual Bandit / MDP over
 an 8-dimensional observable task-and-ontology state vector `phi(s) in [0, 1]^8`:
@@ -18,10 +18,16 @@ Key theoretical properties:
      Selects `argmax_a [ theta_a^T phi(s) - beta * sqrt(phi(s)^T Sigma_a phi(s)) ]`,
      penalizing out-of-distribution action extrapolations and preventing destructive
      late-round over-editing when corroborated subgraphs are already locked.
-  3. Online Sherman-Morrison Conjugate Updates from Verifiable Intrinsic Rewards:
+  3. RRSI Temporal Annealing & L1 Pruner Rollback (`arXiv:2609.24972`):
+     Anneals proposal temperature `T(r, tau_rem) = clip(gamma^r * min(1, tau_rem/0.75), 0.18, 1.0)`
+     across verification rounds `r = 0, 1, 2`, decaying allowed turn budgets and edit-bundle
+     cardinality (`max_edit_targets: 8 -> 3 -> 1`), disabling late-round speculative `O'`
+     downsizing (`r >= 1`), and rolling back any edit that increases Sheaf/Algebraic/Tail
+     ontology defects or pushes utilization onto the `G=0` cliff (`eta_max > 0.992`).
+  4. Online Sherman-Morrison Conjugate Updates from Verifiable Intrinsic Rewards:
      Updates `(theta_a, Sigma_a)` in O(d^2) pure-Python arithmetic (`< 0.05 ms`,
      zero external dependencies, zero task prompts/files stored) using container-verifiable
-     audit/verifier convergence and KV-cache efficiency signals.
+     audit/verifier/pruner convergence and KV-cache efficiency signals.
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ from typing import Any
 STATE_DIM = 8
 DEFAULT_BETA_PESSIMISM = 0.08
 DEFAULT_ONLINE_ETA = 0.35
+RRSI_DECAY_GAMMA = 0.58
 
 
 @dataclass(frozen=True)
@@ -195,6 +202,86 @@ class RLDecision:
   phi: list[float]
 
 
+@dataclass(frozen=True)
+class AnnealedBudget:
+  """RRSI (arXiv:2609.24972) Temporally Annealed Verification & Repair Budget."""
+
+  round_idx: int
+  temperature: float
+  verifier_turns: int
+  fix_turns: int
+  max_edit_targets: int
+  allow_o_prime_probe: bool
+
+
+def compute_rrsi_annealed_budget(
+    decision: RLDecision,
+    *,
+    round_idx: int,
+    time_left_ratio: float,
+    hard_defect_count: int = 0,
+    gamma: float = RRSI_DECAY_GAMMA,
+) -> AnnealedBudget:
+  """Computes RRSI temporally annealed temperature, turn ceilings, and L0 edit-bundle cap."""
+  r = max(0, int(round_idx))
+  tau_scaled = min(1.0, max(0.05, float(time_left_ratio)) / 0.75)
+  temp = round(min(1.0, max(0.18, (float(gamma) ** r) * tau_scaled)), 4)
+  if r == 0:
+    ver_t = decision.spec.verifier_max_turns
+    fix_t = decision.spec.fix_max_turns
+    max_targets = 8
+    allow_probe = bool(temp >= 0.55 and hard_defect_count == 0)
+  else:
+    ver_scale = min(0.82, max(0.45, 0.38 + 0.58 * temp))
+    fix_scale = min(0.80, max(0.40, 0.32 + 0.65 * temp))
+    ver_t = max(8, round(decision.spec.verifier_max_turns * ver_scale))
+    fix_t = max(8, round(decision.spec.fix_max_turns * fix_scale))
+    max_targets = max(1, min(4, round(7.0 * temp)))
+    allow_probe = False
+  return AnnealedBudget(
+      round_idx=r,
+      temperature=temp,
+      verifier_turns=ver_t,
+      fix_turns=fix_t,
+      max_edit_targets=max_targets,
+      allow_o_prime_probe=allow_probe,
+  )
+
+
+def should_prune_and_rollback_edit(
+    *,
+    round_idx: int,
+    has_clean_snapshot: bool,
+    pre_defect_count: int,
+    post_defect_count: int,
+    post_audit_ok: bool,
+    pre_peak_utilization: float = 0.0,
+    post_peak_utilization: float = 0.0,
+) -> tuple[bool, str]:
+  """RRSI Critic + L1 Pruner & Temporal Snapshot Rollback Gate."""
+  if not has_clean_snapshot:
+    return False, "no_clean_snapshot"
+  if not post_audit_ok:
+    return True, "post_audit_failed"
+  if post_defect_count > pre_defect_count and (
+      round_idx >= 1 or post_defect_count >= pre_defect_count + 2
+  ):
+    return (
+        True,
+        f"ontology_sheaf_algebraic_regression({pre_defect_count}->{post_defect_count})",
+    )
+  if (
+      round_idx >= 1
+      and 0.0 < pre_peak_utilization <= 0.975
+      and post_peak_utilization > 0.992
+  ):
+    return (
+        True,
+        f"late_round_cliff_push({pre_peak_utilization:.3f}->{post_peak_utilization:.3f})",
+    )
+  return False, "accepted"
+
+
 def compute_intrinsic_advantage(
     *,
     post_audit_ok: bool,
@@ -256,6 +343,8 @@ class ParetoRLController:
     self.decisions: list[RLDecision] = []
     self.session_updates: int = 0
     self.last_intrinsic_adv: float = 0.0
+    self.last_annealed_budget: AnnealedBudget | None = None
+    self.pruned_rollbacks: int = 0
 
   def select_action(
       self,
@@ -309,10 +398,29 @@ class ParetoRLController:
     self.last_intrinsic_adv = adv
     return adv
 
-  def render_surgical_guard_note(self, decision: RLDecision) -> str:
-    """Optional 1-line append-only guard note when RL selects `surgical_lock_guard`."""
-    if not decision.spec.surgical_lock_guard:
+  def render_surgical_guard_note(
+      self,
+      decision: RLDecision,
+      budget: AnnealedBudget | None = None,
+  ) -> str:
+    """Append-only RRSI Temporal Annealing & Pareto RL guard note."""
+    if not decision.spec.surgical_lock_guard and (
+        budget is None or budget.round_idx == 0
+    ):
       return ""
+    if budget is not None:
+      probe_note = (
+          "speculative `O'` downsizing across already-feasible zones is FROZEN at this annealed temperature"
+          if not budget.allow_o_prime_probe
+          else "keep max(DCR) <= 0.92 safety margin"
+      )
+      return (
+          f"\n- **PARETO RL + RRSI TEMPORAL ANNEALING (`{decision.action}`, A_LCB={decision.a_lcb:+.3f},"
+          f" T={budget.temperature:.2f}, max_edit_targets<={budget.max_edit_targets})**: "
+          f"Keep ALL already-verified sheets/zones/BOM keys strictly intact; modify AT MOST"
+          f" {budget.max_edit_targets} proven `[CRITICAL G=0]` target(s), synchronize ALL cross-file"
+          f" totals from one SSOT script, and note that {probe_note}!"
+      )
     return (
         f"\n- **PARETO RL POLICY (`{decision.action}`, A_LCB={decision.a_lcb:+.3f})**: "
         "Keep ALL already-verified sheets/zones/BOM keys strictly intact; modify ONLY items "
@@ -325,9 +433,15 @@ class ParetoRLController:
         if self.decisions
         else "none"
     )
+    ann_s = (
+        f"T={self.last_annealed_budget.temperature:.2f},cap={self.last_annealed_budget.max_edit_targets}"
+        if self.last_annealed_budget is not None
+        else "none"
+    )
     total_obs = sum(int(v.get("n_obs", 0)) for v in LIVE_RL_POSTERIORS.values())
     return (
         f"rl_trace: n_obs={total_obs} | decisions={len(self.decisions)} | "
-        f"last={last_s} | session_updates={self.session_updates} | "
+        f"last={last_s} | rrsi={ann_s} | pruned={self.pruned_rollbacks} | "
+        f"session_updates={self.session_updates} | "
         f"last_adv={self.last_intrinsic_adv:+.3f} | global_updates={LIVE_ONLINE_UPDATES_TOTAL}"
     )

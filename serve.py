@@ -3035,9 +3035,40 @@ class PLEApexHarness:
           recent_phys_anoms = await og.scan_deliverables(self.session, changed_files)
           if recent_phys_anoms:
             await self.session.log(
-                f"ontology round {round_idx + 1}: {len(recent_phys_anoms)} physical tail anomaly(s): "
-                + "; ".join(a.target for a in recent_phys_anoms[:4])
+                f"ontology round {round_idx + 1}: {len(recent_phys_anoms)} beyond-graph anomaly(s): "
+                + "; ".join(f"{a.kind}:{a.target}" for a in recent_phys_anoms[:4])
             )
+        pre_defect_count = len(recent_phys_anoms)
+        pre_peak_util = (
+            og.last_slack_spectrum.peak_utilization if og is not None else 0.0
+        )
+
+        round_cost_before = self.tracker.total.cost_usd
+        t_ratio = (
+            (left / initial_budget)
+            if (left is not None and initial_budget > 0)
+            else max(0.15, 1.0 - 0.25 * round_idx)
+        )
+        rl_ver_dec: rl_policy.RLDecision | None = None
+        ver_budget: rl_policy.AnnealedBudget | None = None
+        if rl_ctrl is not None:
+          phi_ver = rl_policy.build_state_vector(
+              active_corpus_count=active_doc_est,
+              has_structured_opt=has_struct_opt_hint,
+              has_multi_mcp=(len(self.mcp_map) >= 20),
+              round_idx=round_idx,
+              locked_verified_count=(len(og.locked_verified_targets) if og is not None else 0),
+              max_surprisal_bits=(og.max_surprisal_bits if og is not None else 0.0),
+              time_left_ratio=t_ratio,
+          )
+          rl_ver_dec = rl_ctrl.select_action(phi_ver, allow_referee=False)
+          ver_budget = rl_policy.compute_rrsi_annealed_budget(
+              rl_ver_dec,
+              round_idx=round_idx,
+              time_left_ratio=t_ratio,
+              hard_defect_count=pre_defect_count,
+          )
+          rl_ctrl.last_annealed_budget = ver_budget
 
         verifier = RoleRunner(
             role="verifier",
@@ -3066,8 +3097,15 @@ class PLEApexHarness:
               f"{clip(prior_verdict, 6000)}"
           )
         mg_ver_brief = f"\n\n{mg.render_verifier_brief()}" if mg is not None else ""
+        allow_ver_probe = (
+            ver_budget.allow_o_prime_probe
+            if ver_budget is not None
+            else (round_idx == 0 and pre_defect_count == 0)
+        )
         og_ver_brief_txt = (
-            og.render_verifier_ontology_brief(recent_phys_anoms)
+            og.render_verifier_ontology_brief(
+                recent_phys_anoms, allow_o_prime_probe=allow_ver_probe
+            )
             if og is not None
             else ""
         )
@@ -3089,27 +3127,9 @@ class PLEApexHarness:
             if left is None
             else max(finish_margin, left * ver_share if left > 900 else finish_margin)
         )
-        round_cost_before = self.tracker.total.cost_usd
-        t_ratio = (
-            (left / initial_budget)
-            if (left is not None and initial_budget > 0)
-            else max(0.15, 1.0 - 0.25 * round_idx)
-        )
-        rl_ver_dec: rl_policy.RLDecision | None = None
-        if rl_ctrl is not None:
-          phi_ver = rl_policy.build_state_vector(
-              active_corpus_count=active_doc_est,
-              has_structured_opt=has_struct_opt_hint,
-              has_multi_mcp=(len(self.mcp_map) >= 20),
-              round_idx=round_idx,
-              locked_verified_count=(len(og.locked_verified_targets) if og is not None else 0),
-              max_surprisal_bits=(og.max_surprisal_bits if og is not None else 0.0),
-              time_left_ratio=t_ratio,
-          )
-          rl_ver_dec = rl_ctrl.select_action(phi_ver, allow_referee=False)
         ver_turns = (
-            min(VERIFIER_MAX_TURNS, rl_ver_dec.spec.verifier_max_turns)
-            if rl_ver_dec is not None
+            min(VERIFIER_MAX_TURNS, ver_budget.verifier_turns)
+            if ver_budget is not None
             else (
                 VERIFIER_MAX_TURNS
                 if round_idx == 0
@@ -3149,6 +3169,7 @@ class PLEApexHarness:
           pg.on_verifier_round(round_idx, passed=False)
         og_feedback_block = ""
         rl_fix_dec: rl_policy.RLDecision | None = None
+        fix_budget: rl_policy.AnnealedBudget | None = None
         if og is not None:
           og.ingest_verifier_verdict(
               round_idx,
@@ -3179,9 +3200,18 @@ class PLEApexHarness:
               and og.referee_calls_used < og.max_referee_calls
           )
           rl_fix_dec = rl_ctrl.select_action(phi_fix, allow_referee=can_ref)
+          fix_budget = rl_policy.compute_rrsi_annealed_budget(
+              rl_fix_dec,
+              round_idx=round_idx,
+              time_left_ratio=t_ratio_fix,
+              hard_defect_count=pre_defect_count,
+          )
+          rl_ctrl.last_annealed_budget = fix_budget
           await self.session.log(
-              f"rl round {round_idx + 1}: action={rl_fix_dec.action}"
-              f" (A_LCB={rl_fix_dec.a_lcb:+.3f}, unc={rl_fix_dec.uncertainty:.3f})"
+              f"rl+rrsi round {round_idx + 1}: action={rl_fix_dec.action}"
+              f" (A_LCB={rl_fix_dec.a_lcb:+.3f}, unc={rl_fix_dec.uncertainty:.3f},"
+              f" T={fix_budget.temperature:.2f}, max_targets={fix_budget.max_edit_targets},"
+              f" fix_turns={fix_budget.fix_turns})"
           )
         if og is not None:
           cur_left_ref = self.session.time_left()
@@ -3227,11 +3257,16 @@ class PLEApexHarness:
             )
             og.record_referee_ruling(round_idx, ruling or "")
             await self.session.log(f"referee round {round_idx + 1}: {(ruling or '')[:1200]}")
-          fb_card = og.render_worker_feedback_card()
+          allow_fix_probe = (
+              fix_budget.allow_o_prime_probe
+              if fix_budget is not None
+              else (round_idx == 0 and pre_defect_count == 0)
+          )
+          fb_card = og.render_worker_feedback_card(allow_o_prime_probe=allow_fix_probe)
           if fb_card:
             og_feedback_block = f"\n\n{fb_card}"
         if rl_ctrl is not None and rl_fix_dec is not None:
-          rl_guard = rl_ctrl.render_surgical_guard_note(rl_fix_dec)
+          rl_guard = rl_ctrl.render_surgical_guard_note(rl_fix_dec, budget=fix_budget)
           if rl_guard:
             og_feedback_block = f"{og_feedback_block}{rl_guard}" if og_feedback_block else f"\n\n## [Pareto RL Policy Guidance]{rl_guard}"
         # If the final scheduled verification round caught a confirmed [CRITICAL G=0]
@@ -3270,9 +3305,13 @@ class PLEApexHarness:
             " include internal reviewer tags such as `FIX_REQUIRED`)."
         )
         eff_fix_turns = (
-            min(FIX_MAX_TURNS, rl_fix_dec.spec.fix_max_turns)
-            if rl_fix_dec is not None
-            else FIX_MAX_TURNS
+            min(FIX_MAX_TURNS, fix_budget.fix_turns)
+            if fix_budget is not None
+            else (
+                min(FIX_MAX_TURNS, rl_fix_dec.spec.fix_max_turns)
+                if rl_fix_dec is not None
+                else FIX_MAX_TURNS
+            )
         )
         summary = (
             await worker.run_until_answer(
@@ -3308,8 +3347,9 @@ class PLEApexHarness:
               )
               or summary
           )
-        # Final quick deterministic integrity check after worker fixes
+        # Final quick deterministic integrity + RRSI Pruner/Rollback check after worker fixes
         post_ok = None
+        pruned_this_round = False
         if ENABLE_AUDIT_GATE:
           post_ok, post_changed, post_md = await audit_tools.run_deterministic_audit(
               self.session,
@@ -3324,10 +3364,8 @@ class PLEApexHarness:
               f"post-fix audit round {round_idx + 1}: ok={post_ok}"
               + ("" if post_ok else f" | {post_md.splitlines()[-1][:300]}")
           )
-          if post_ok and post_changed:
-            if await audit_tools.snapshot_deliverables(self.session, post_changed):
-              has_clean_snapshot = True
-          elif post_ok is False and (self.session.time_left() or 9999) > finish_margin + 120:
+          active_post_changed = post_changed
+          if post_ok is False and (self.session.time_left() or 9999) > finish_margin + 120:
             worker.append_user(
                 "Post-fix deterministic deliverable check FAILED:\n\n"
                 f"{post_md}\n\nRepair immediately (re-run your generator so ZIP/files"
@@ -3339,7 +3377,7 @@ class PLEApexHarness:
                 )
                 or summary
             )
-            post_ok, final_changed, last_audit_md = await audit_tools.run_deterministic_audit(
+            post_ok, active_post_changed, last_audit_md = await audit_tools.run_deterministic_audit(
                 self.session,
                 baseline_ts,
                 self.shared_state.get("mcp_calls", []),
@@ -3348,18 +3386,43 @@ class PLEApexHarness:
             if post_ok is None:
               audit_unavailable = True
               await self.session.log(f"post-repair audit unavailable | {last_audit_md}")
-            elif post_ok and final_changed:
-              if await audit_tools.snapshot_deliverables(self.session, final_changed):
-                has_clean_snapshot = True
-            elif post_ok is False and has_clean_snapshot:
+
+          if post_ok and active_post_changed:
+            post_defect_count = pre_defect_count
+            post_peak_util = pre_peak_util
+            if og is not None:
+              post_anoms = await og.scan_deliverables(self.session, active_post_changed)
+              post_defect_count = len(post_anoms)
+              post_peak_util = og.last_slack_spectrum.peak_utilization
+            should_prune, prune_reason = rl_policy.should_prune_and_rollback_edit(
+                round_idx=round_idx,
+                has_clean_snapshot=has_clean_snapshot,
+                pre_defect_count=pre_defect_count,
+                post_defect_count=post_defect_count,
+                post_audit_ok=True,
+                pre_peak_utilization=pre_peak_util,
+                post_peak_utilization=post_peak_util,
+            )
+            if should_prune:
+              pruned_this_round = True
+              if rl_ctrl is not None:
+                rl_ctrl.pruned_rollbacks += 1
               restored = await audit_tools.restore_deliverables(self.session)
+              if og is not None and changed_files:
+                await og.scan_deliverables(self.session, changed_files)
               await self.session.log(
-                  f"ratchet: restored {restored} clean deliverable file(s) after post-fix regression"
+                  f"rrsi_pruner round {round_idx + 1}: rolled back {restored} file(s) ({prune_reason})"
               )
+            else:
+              if await audit_tools.snapshot_deliverables(self.session, active_post_changed):
+                has_clean_snapshot = True
           elif post_ok is False and has_clean_snapshot:
+            pruned_this_round = True
+            if rl_ctrl is not None:
+              rl_ctrl.pruned_rollbacks += 1
             restored = await audit_tools.restore_deliverables(self.session)
             await self.session.log(
-                f"ratchet: restored {restored} clean deliverable file(s) before exit"
+                f"ratchet: restored {restored} clean deliverable file(s) after post-fix regression"
             )
         if rl_ctrl is not None and rl_fix_dec is not None and post_ok is not None:
           c_rat_fix = (
@@ -3367,11 +3430,16 @@ class PLEApexHarness:
           )
           rl_ctrl.observe_round_outcome(
               rl_fix_dec,
-              post_audit_ok=post_ok,
+              post_audit_ok=(bool(post_ok) and not pruned_this_round),
               verifier_converged=False,  # The fix has not yet passed a fresh verifier round.
               cache_hit_ratio=c_rat_fix,
               round_cost_norm=(self.tracker.total.cost_usd - round_cost_before) / model_cost_scale,
           )
+        if pruned_this_round and round_idx >= 1:
+          await self.session.log(
+              f"rrsi_pruner round {round_idx + 1}: stopping verification cleanly on restored clean snapshot"
+          )
+          break
         round_idx += 1
 
     final_text = (summary or self.session.final_message or "").strip()

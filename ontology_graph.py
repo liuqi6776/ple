@@ -2,10 +2,10 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 
-"""Online Domain-Ontology, Population-Rarity & Agent-Graph Controller (PLE-Apex v3.5).
+"""Online Beyond-Graph Ontology, Population-Rarity & Agent-Graph Controller (PLE-Apex v4.0).
 
-Couples three layers inside `/opt/harness` with ZERO prefix-cache invalidation
-and ZERO task-specific branching:
+Couples six zero-token mathematical & epistemic layers inside `/opt/harness` with
+ZERO prefix-cache invalidation and ZERO task-specific branching:
 
   1. Agent-Relation Topology (`AgentNode` + epistemic edges):
      Tracks `subagent:<id>`, `worker`, `auditor`, `verifier:r<k>`, and
@@ -18,14 +18,26 @@ and ZERO task-specific branching:
      log-normal population envelopes `[p01_low, p10_typ, p90_typ, p99_high]`
      and hard physical bounds—catching `12x` (`ft/in`), `10.76x` (`m2/ft2`,
      `lux/fc`), `100x` (fraction/percent), `1000x` (`kip/lb`, `kA/A`), and
-     ratio-inversion (`min/avg` vs `avg/min`) tail anomalies directly on
-     delivered `.xlsx`/`.csv`/`.json` schedules without false-positiving on
-     local zero-crossing stations.
-  3. Empirical Trajectory Population Baseline (`N = 206` trajectories):
+     ratio-inversion (`min/avg` vs `avg/min`) tail anomalies.
+  3. Cellular Sheaf Cross-File Coboundary Ontology (`SHEAF_COBOUNDARY_DEFECT`):
+     Models multi-file deliverable packages (`.xlsx`, `.csv`, `.json`, `.md`) as a
+     Cellular Sheaf over shared canonical invariants (`installed_cost_usd`,
+     `total_cost_usd`, `lifecycle_cost_usd`, `npv_usd`, `sds`, `sd1`, `pg_psf`,
+     `wind_speed_mph`, `total_load_kva`), flagging non-zero coboundary residuals
+     `||delta^0 s||_rel > 1.5%` when late-round edits desynchronize cross-file totals.
+  4. Dimensional & Algebraic Conservation Law Ontology (`ALGEBRAIC_LAW_VIOLATION`):
+     Verifies row-level categorical homomorphisms (`qty * unit_cost == total_cost`,
+     `demand / capacity == dcr`, `resisting / driving == fos`, `avg_fc / min_fc == uniformity`)
+     even when every individual column stays inside its 1-D `[p01, p99]` prior.
+  5. Polytope Dual Slack-Spectrum Probe (`PolytopeSlackSpectrum`):
+     Computes normalized active-constraint utilization `eta_max = max_i(g_k(x_i)/b_k)`
+     to distinguish naive over-designed solutions (`eta_max < 0.50`, triggering
+     `Harness^2` `O'` candidate probing in Round 1) from razor-thin cliff designs
+     (`eta_max > 0.975`, guarding against late-round `G=0` cliff regressions).
+  6. Empirical Trajectory Population Baseline (`N = 214` trajectories):
      Quantifies how rare (`surprisal_bits = -log2(p_pop)`) a current-round
-     runtime event is relative to normal engineering runs, freezing corroborated
-     subgraphs and dynamically routing rare epistemic splits (`p_pop <= 0.0625`)
-     to an isolated, `/tmp/ple_work`-sandboxed `Referee Specialist` before Fix.
+     runtime event is relative to normal engineering runs, dynamically routing
+     rare epistemic splits (`p_pop <= 0.0625`) to an isolated `Referee Specialist`.
 """
 
 from __future__ import annotations
@@ -392,24 +404,240 @@ import csv, io, json, os, re, sys, zipfile
 
 paths = json.loads(sys.stdin.read() or "[]")
 series = {}  # key -> {"label": str, "col": str, "vals": [float]}
+sheaf_scalars = []  # [{"file_id": str, "label": str, "concept": str, "val": float}]
+algebraic_violations = []  # [{"label": str, "law": str, "row": int, "detail": str, "rel_err": float}]
 
-def _push(label, col, raw_v):
+SHEAF_KEY_MAP = {
+    "installed_cost_usd": "installed_cost_usd",
+    "total_installed_cost_usd": "installed_cost_usd",
+    "total_installed_cost": "installed_cost_usd",
+    "total_cost_usd": "total_cost_usd",
+    "grand_total_usd": "total_cost_usd",
+    "total_project_cost_usd": "total_cost_usd",
+    "capex_usd": "total_cost_usd",
+    "total_capex_usd": "total_cost_usd",
+    "lifecycle_cost_usd": "lifecycle_cost_usd",
+    "lcc_usd": "lifecycle_cost_usd",
+    "total_lcc_usd": "lifecycle_cost_usd",
+    "npv_usd": "npv_usd",
+    "net_present_value_usd": "npv_usd",
+    "sds": "seismic_sds",
+    "s_ds": "seismic_sds",
+    "design_sds": "seismic_sds",
+    "sd1": "seismic_sd1",
+    "s_d1": "seismic_sd1",
+    "design_sd1": "seismic_sd1",
+    "pg_psf": "ground_snow_pg_psf",
+    "ground_snow_load_psf": "ground_snow_pg_psf",
+    "wind_speed_mph": "basic_wind_mph",
+    "basic_wind_speed_mph": "basic_wind_mph",
+    "v_ult_mph": "basic_wind_mph",
+    "total_demand_kva": "total_load_kva",
+    "total_connected_kva": "total_load_kva",
+    "design_load_kva": "total_load_kva",
+}
+
+def _to_float(raw_v):
     if raw_v is None or isinstance(raw_v, bool):
-        return
+        return None
     if isinstance(raw_v, (int, float)):
         fv = float(raw_v)
     else:
-        s = str(raw_v).strip().replace(",", "")
+        s = str(raw_v).strip().replace(",", "").lstrip("$")
         m = re.match(r"^(-?\d+(?:\.\d+)?)\s*%?$", s)
         if not m:
-            return
+            return None
         fv = float(m.group(1))
     if fv != fv or abs(fv) > 1e15:
+        return None
+    return fv
+
+def _file_id_from_label(label):
+    parts = str(label).split("::")
+    if len(parts) >= 2 and parts[0].lower().endswith(".zip"):
+        return f"{parts[0]}::{os.path.basename(parts[1])}"
+    return parts[0]
+
+def _push_sheaf(label, col, raw_v):
+    c_id = SHEAF_KEY_MAP.get(col)
+    if not c_id:
+        return
+    fv = _to_float(raw_v)
+    if fv is None or fv == 0.0:
+        return
+    if len(sheaf_scalars) < 240:
+        sheaf_scalars.append({
+            "file_id": _file_id_from_label(label),
+            "label": label,
+            "concept": c_id,
+            "key": col,
+            "val": fv,
+        })
+
+def _push(label, col, raw_v):
+    fv = _to_float(raw_v)
+    if fv is None:
         return
     k = f"{label}::{col}"
     rec = series.setdefault(k, {"label": label, "col": col, "vals": []})
     if len(rec["vals"]) < 600:
         rec["vals"].append(fv)
+
+def _unit_suffix(col_name):
+    for sfx in ("_kip_ft", "_kn_m", "_knm", "_kip", "_klf", "_plf", "_psf", "_ksf",
+                "_kpa", "_mpa", "_psi", "_ksi", "_kn", "_kva", "_kw", "_amps", "_ka",
+                "_fc", "_lux", "_gpm", "_cfm", "_ft", "_in", "_mm", "_m"):
+        if col_name.endswith(sfx):
+            return sfx
+    return ""
+
+def _check_table_algebraic_laws(hdrs, data_rows, label):
+    if len(algebraic_violations) >= 25 or not hdrs or not data_rows:
+        return
+    if "register" in label.lower() or "finding" in label.lower():
+        return
+    hmap = {h: i for i, h in enumerate(hdrs) if h}
+
+    # Law 1: BOM / Cost Conservation (qty * unit_cost == total_cost) when no markup/tax/waste column exists
+    has_modifier = any(
+        re.search(r"(?:markup|waste|tax|discount|multiplier|contingency|factor|burden|overhead|fee)", h)
+        for h in hmap
+    )
+    if not has_modifier:
+        q_col = next((h for h in ("qty", "quantity", "count", "units") if h in hmap), None)
+        u_col = next((h for h in ("unit_cost", "unit_cost_usd", "unit_price", "unit_price_usd", "rate_usd") if h in hmap), None)
+        t_col = next((h for h in ("total_cost", "total_cost_usd", "extended_cost", "extended_cost_usd", "line_total", "line_total_usd") if h in hmap), None)
+        if q_col and u_col and t_col:
+            qi, ui, ti = hmap[q_col], hmap[u_col], hmap[t_col]
+            for r_idx, rr in enumerate(data_rows[:300], start=2):
+                if not rr or max(qi, ui, ti) >= len(rr):
+                    continue
+                first_txt = str(rr[0] or "").strip().lower()
+                if "total" in first_txt or "subtotal" in first_txt or "summary" in first_txt:
+                    if first_txt in ("total", "grand total", "total cost"):
+                        _push_sheaf(label, t_col, rr[ti])
+                    continue
+                qv, uv, tv = _to_float(rr[qi]), _to_float(rr[ui]), _to_float(rr[ti])
+                if qv is None or uv is None or tv is None or qv == 0.0 or uv == 0.0 or tv == 0.0:
+                    continue
+                exp_t = qv * uv
+                rel = abs(exp_t - tv) / max(abs(exp_t), abs(tv), 1.0)
+                if rel > 0.025 and abs(exp_t - tv) > 1.5:
+                    algebraic_violations.append({
+                        "label": label,
+                        "law": "PRODUCT_CONSERVATION",
+                        "row": r_idx,
+                        "detail": (
+                            f"`{label}` row {r_idx}: `{q_col}` ({qv:g}) * `{u_col}` ({uv:g}) = {exp_t:.4g},"
+                            f" contradicting `{t_col}` = {tv:.4g} (rel_err={rel*100:.1f}%)"
+                        ),
+                        "rel_err": round(rel, 4),
+                    })
+                    break
+
+    # Law 2: Utilization Ratio Homomorphism (demand / capacity == dcr)
+    dcr_col = next((h for h in ("dcr", "d_c_ratio", "utilization_ratio", "demand_capacity_ratio") if h in hmap), None)
+    if dcr_col:
+        dem_cands = [h for h in hmap if re.match(r"^(?:demand|factored_demand|shear_demand|moment_demand|uplift_demand|gravity_demand|axial_demand|vu|mu|pu|tu)(?:_|$)", h)]
+        cap_cands = [h for h in hmap if re.match(r"^(?:capacity|design_capacity|allowable_capacity|shear_capacity|moment_capacity|uplift_capacity|gravity_capacity|axial_capacity|phi_vn|phi_mn|phi_pn|phi_tn)(?:_|$)", h)]
+        pair = None
+        for dc in dem_cands:
+            dsfx = _unit_suffix(dc)
+            for cc in cap_cands:
+                if _unit_suffix(cc) == dsfx:
+                    pair = (dc, cc)
+                    break
+            if pair:
+                break
+        if pair:
+            di, ci, ri = hmap[pair[0]], hmap[pair[1]], hmap[dcr_col]
+            for r_idx, rr in enumerate(data_rows[:300], start=2):
+                if not rr or max(di, ci, ri) >= len(rr):
+                    continue
+                first_txt = str(rr[0] or "").strip().lower()
+                if "total" in first_txt or "max" in first_txt or "summary" in first_txt:
+                    continue
+                dv, cv, rv = _to_float(rr[di]), _to_float(rr[ci]), _to_float(rr[ri])
+                if dv is None or cv is None or rv is None or cv <= 0.0 or dv < 0.0 or rv <= 0.0:
+                    continue
+                exp_r = abs(dv) / cv
+                rel = abs(exp_r - rv) / max(exp_r, rv, 0.05)
+                if rel > 0.035 and abs(exp_r - rv) > 0.015:
+                    algebraic_violations.append({
+                        "label": label,
+                        "law": "DCR_RATIO_HOMOMORPHISM",
+                        "row": r_idx,
+                        "detail": (
+                            f"`{label}` row {r_idx}: `{pair[0]}` ({dv:g}) / `{pair[1]}` ({cv:g}) = {exp_r:.4g},"
+                            f" contradicting `{dcr_col}` = {rv:.4g} (rel_err={rel*100:.1f}%)"
+                        ),
+                        "rel_err": round(rel, 4),
+                    })
+                    break
+
+    # Law 3: Safety Factor Ratio Homomorphism (resisting / driving == fos)
+    fos_col = next((h for h in ("fos", "fs", "factor_of_safety", "safety_factor") if h in hmap), None)
+    if fos_col:
+        res_cands = [h for h in hmap if re.match(r"^(?:resisting|stabilizing)(?:_|$)", h)]
+        drv_cands = [h for h in hmap if re.match(r"^(?:driving|overturning_moment|sliding_force|destabilizing)(?:_|$)", h)]
+        fpair = None
+        for rc in res_cands:
+            rsfx = _unit_suffix(rc)
+            for dc in drv_cands:
+                if _unit_suffix(dc) == rsfx:
+                    fpair = (rc, dc)
+                    break
+            if fpair:
+                break
+        if fpair:
+            rsi, dri, fi = hmap[fpair[0]], hmap[fpair[1]], hmap[fos_col]
+            for r_idx, rr in enumerate(data_rows[:300], start=2):
+                if not rr or max(rsi, dri, fi) >= len(rr):
+                    continue
+                rsv, drv, fv = _to_float(rr[rsi]), _to_float(rr[dri]), _to_float(rr[fi])
+                if rsv is None or drv is None or fv is None or drv <= 0.0 or rsv <= 0.0 or fv <= 0.0:
+                    continue
+                exp_f = rsv / drv
+                rel = abs(exp_f - fv) / max(exp_f, fv, 0.1)
+                if rel > 0.035 and abs(exp_f - fv) > 0.025:
+                    algebraic_violations.append({
+                        "label": label,
+                        "law": "FOS_RATIO_HOMOMORPHISM",
+                        "row": r_idx,
+                        "detail": (
+                            f"`{label}` row {r_idx}: `{fpair[0]}` ({rsv:g}) / `{fpair[1]}` ({drv:g}) = {exp_f:.4g},"
+                            f" contradicting `{fos_col}` = {fv:.4g} (rel_err={rel*100:.1f}%)"
+                        ),
+                        "rel_err": round(rel, 4),
+                    })
+                    break
+
+    # Law 4: Photometric Uniformity Homomorphism (avg_fc / min_fc == uniformity)
+    uni_col = next((h for h in ("uniformity", "uniformity_ratio", "avg_to_min") if h in hmap), None)
+    avg_col = next((h for h in ("avg_maintained_fc", "avg_fc", "e_avg_fc", "avg_lux") if h in hmap), None)
+    min_col = next((h for h in ("min_maintained_fc", "min_fc", "e_min_fc", "min_lux") if h in hmap), None)
+    if uni_col and avg_col and min_col and (_unit_suffix(avg_col) == _unit_suffix(min_col)):
+        ai, mi, ui = hmap[avg_col], hmap[min_col], hmap[uni_col]
+        for r_idx, rr in enumerate(data_rows[:300], start=2):
+            if not rr or max(ai, mi, ui) >= len(rr):
+                continue
+            av, mv, uv = _to_float(rr[ai]), _to_float(rr[mi]), _to_float(rr[ui])
+            if av is None or mv is None or uv is None or mv <= 0.0 or av <= 0.0 or uv <= 0.0:
+                continue
+            exp_u = av / mv
+            rel = abs(exp_u - uv) / max(exp_u, uv, 0.1)
+            if rel > 0.035 and abs(exp_u - uv) > 0.03:
+                algebraic_violations.append({
+                    "label": label,
+                    "law": "UNIFORMITY_RATIO_HOMOMORPHISM",
+                    "row": r_idx,
+                    "detail": (
+                        f"`{label}` row {r_idx}: `{avg_col}` ({av:g}) / `{min_col}` ({mv:g}) = {exp_u:.4g},"
+                        f" contradicting `{uni_col}` = {uv:.4g} (rel_err={rel*100:.1f}%)"
+                    ),
+                    "rel_err": round(rel, 4),
+                })
+                break
 
 def _scan_xlsx_bytes(raw_b, label):
     try:
@@ -419,19 +647,35 @@ def _scan_xlsx_bytes(raw_b, label):
             rows = list(wb[sn].iter_rows(values_only=True))
             if len(rows) < 2:
                 continue
+            slabel = f"{label}::{sn}"
             hdrs = [re.sub(r"[^a-z0-9]+", "_", str(c or "").strip().lower()).strip("_") for c in rows[0]]
-            if len(hdrs) >= 2 and hdrs[0] in ("key", "parameter") and hdrs[1] == "value":
-                for rr in rows[1:80]:
-                    if rr and len(rr) >= 2 and rr[0] is not None:
+            nonempty_rows = [rr for rr in rows[1:500] if rr and any(x is not None and str(x).strip() != "" for x in rr)]
+            if len(hdrs) >= 2 and hdrs[0] in ("key", "parameter", "metric", "item") and hdrs[1] == "value":
+                seen_k = {}
+                for rr in nonempty_rows[:80]:
+                    if len(rr) >= 2 and rr[0] is not None:
                         kname = re.sub(r"[^a-z0-9]+", "_", str(rr[0]).strip().lower()).strip("_")
-                        _push(f"{label}::{sn}", kname, rr[1])
+                        _push(slabel, kname, rr[1])
+                        seen_k[kname] = seen_k.get(kname, 0) + 1
+                for rr in nonempty_rows[:80]:
+                    if len(rr) >= 2 and rr[0] is not None:
+                        kname = re.sub(r"[^a-z0-9]+", "_", str(rr[0]).strip().lower()).strip("_")
+                        if seen_k.get(kname) == 1:
+                            _push_sheaf(slabel, kname, rr[1])
             else:
+                is_line_item_bom = any(
+                    h in ("qty", "quantity", "unit_cost", "unit_cost_usd", "unit_price", "unit_price_usd")
+                    for h in hdrs
+                )
                 for c_i, hn in enumerate(hdrs):
                     if not hn:
                         continue
-                    for rr in rows[1:500]:
-                        if rr and c_i < len(rr):
-                            _push(f"{label}::{sn}", hn, rr[c_i])
+                    for rr in nonempty_rows:
+                        if c_i < len(rr):
+                            _push(slabel, hn, rr[c_i])
+                    if len(nonempty_rows) == 1 and not is_line_item_bom and c_i < len(nonempty_rows[0]):
+                        _push_sheaf(slabel, hn, nonempty_rows[0][c_i])
+                _check_table_algebraic_laws(hdrs, nonempty_rows, slabel)
         wb.close()
     except Exception:
         pass
@@ -442,29 +686,62 @@ def _scan_csv_bytes(raw_b, label):
         if len(rows) < 2:
             return
         hdrs = [re.sub(r"[^a-z0-9]+", "_", str(c or "").strip().lower()).strip("_") for c in rows[0]]
-        for c_i, hn in enumerate(hdrs):
-            if not hn:
-                continue
-            for rr in rows[1:500]:
-                if rr and c_i < len(rr):
-                    _push(label, hn, rr[c_i])
+        nonempty_rows = [rr for rr in rows[1:500] if rr and any(str(x).strip() != "" for x in rr)]
+        if len(hdrs) >= 2 and hdrs[0] in ("key", "parameter", "metric") and hdrs[1] == "value":
+            for rr in nonempty_rows[:80]:
+                if len(rr) >= 2 and rr[0]:
+                    kname = re.sub(r"[^a-z0-9]+", "_", str(rr[0]).strip().lower()).strip("_")
+                    _push(label, kname, rr[1])
+                    _push_sheaf(label, kname, rr[1])
+        else:
+            is_line_item_bom = any(
+                h in ("qty", "quantity", "unit_cost", "unit_cost_usd", "unit_price", "unit_price_usd")
+                for h in hdrs
+            )
+            for c_i, hn in enumerate(hdrs):
+                if not hn:
+                    continue
+                for rr in nonempty_rows:
+                    if c_i < len(rr):
+                        _push(label, hn, rr[c_i])
+                if len(nonempty_rows) == 1 and not is_line_item_bom and c_i < len(nonempty_rows[0]):
+                    _push_sheaf(label, hn, nonempty_rows[0][c_i])
+            _check_table_algebraic_laws(hdrs, nonempty_rows, label)
     except Exception:
         pass
 
-def _scan_json_obj(obj, label, depth=0):
+def _scan_json_obj(obj, label, depth=0, sheaf_only=False):
     if depth > 3 or not isinstance(obj, dict):
         return
     for k, v in obj.items():
         kn = re.sub(r"[^a-z0-9]+", "_", str(k).strip().lower()).strip("_")
         if isinstance(v, (int, float)) and not isinstance(v, bool):
-            _push(label, kn, v)
+            if not sheaf_only:
+                _push(label, kn, v)
+            if depth <= 2:
+                _push_sheaf(label, kn, v)
+        elif isinstance(v, str):
+            fv = _to_float(v)
+            if fv is not None and depth <= 2:
+                _push_sheaf(label, kn, fv)
         elif isinstance(v, dict):
             vals = [x for x in v.values() if isinstance(x, (int, float)) and not isinstance(x, bool)]
-            if vals and len(vals) == len(v):
+            if vals and len(vals) == len(v) and not sheaf_only:
                 for sv in vals:
                     _push(label, kn, sv)
             else:
-                _scan_json_obj(v, label, depth + 1)
+                _scan_json_obj(v, label, depth + 1, sheaf_only=sheaf_only)
+
+def _scan_md_bytes(raw_b, label):
+    try:
+        txt = raw_b.decode("utf-8-sig", errors="replace")
+        for m in re.finditer(r"```json\s*(\{.*?\})\s*```", txt, flags=re.S | re.I):
+            try:
+                _scan_json_obj(json.loads(m.group(1)), label, depth=0, sheaf_only=True)
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 for p in paths[:30]:
     if not os.path.isfile(p):
@@ -485,12 +762,16 @@ for p in paths[:30]:
                         _scan_csv_bytes(zf.read(info), mlbl)
                     elif mext == ".json":
                         _scan_json_obj(json.loads(zf.read(info).decode("utf-8-sig", errors="replace")), mlbl)
+                    elif mext == ".md":
+                        _scan_md_bytes(zf.read(info), mlbl)
         elif ext in (".xlsx", ".xlsm"):
             _scan_xlsx_bytes(open(p, "rb").read(), bn)
         elif ext == ".csv":
             _scan_csv_bytes(open(p, "rb").read(), bn)
         elif ext == ".json":
             _scan_json_obj(json.loads(open(p, "r", encoding="utf-8-sig", errors="replace").read()), bn)
+        elif ext == ".md":
+            _scan_md_bytes(open(p, "rb").read(), bn)
     except Exception:
         pass
 
@@ -506,7 +787,11 @@ for rec in series.values():
         "min": min(vs),
         "max": max(vs),
     })
-print(json.dumps(summary))
+print(json.dumps({
+    "series": summary,
+    "sheaf_scalars": sheaf_scalars,
+    "algebraic_violations": algebraic_violations,
+}))
 """
 
 
@@ -521,12 +806,30 @@ class AgentNode:
 
 @dataclass
 class AnomalyEvent:
-  kind: str  # "PHYSICAL_TAIL_ANOMALY" | "EPISTEMIC_SPLIT" | "TRAJECTORY_TAIL_ANOMALY"
+  kind: str  # "PHYSICAL_TAIL_ANOMALY" | "SHEAF_COBOUNDARY_DEFECT" | "ALGEBRAIC_LAW_VIOLATION" | "EPISTEMIC_SPLIT" | "TRAJECTORY_TAIL_ANOMALY"
   target: str
   detail: str
   z_pop: float
   p_pop: float
   surprisal_bits: float
+
+
+@dataclass(frozen=True)
+class PolytopeSlackSpectrum:
+  """Active-constraint utilization spectrum `eta_max = max_i(g_k(x_i) / b_k)` across deliverables."""
+
+  regime: str  # "NO_ACTIVE_CONSTRAINTS" | "UNDER_OPTIMIZED_NAIVE" | "WELL_CALIBRATED" | "CLIFF_DANGER"
+  peak_utilization: float
+  min_slack: float
+  governing_target: str
+  summary_note: str
+
+
+HARD_ONTOLOGY_DEFECT_KINDS: frozenset[str] = frozenset({
+    "PHYSICAL_TAIL_ANOMALY",
+    "SHEAF_COBOUNDARY_DEFECT",
+    "ALGEBRAIC_LAW_VIOLATION",
+})
 
 
 class OntologyAgentGraph:
@@ -544,6 +847,14 @@ class OntologyAgentGraph:
     self.arbitrated_rulings: list[str] = []
     self.anomalies: list[AnomalyEvent] = []
     self.observed_concepts: dict[str, dict[str, Any]] = {}
+    self.last_scan_anomalies: list[AnomalyEvent] = []
+    self.last_slack_spectrum: PolytopeSlackSpectrum = PolytopeSlackSpectrum(
+        regime="NO_ACTIVE_CONSTRAINTS",
+        peak_utilization=0.0,
+        min_slack=1.0,
+        governing_target="",
+        summary_note="",
+    )
     self.last_round_splits: list[str] = []
     self.max_surprisal_bits: float = 0.0
 
@@ -564,10 +875,161 @@ class OntologyAgentGraph:
     )
     self._add_edge(aid, "feeds_corpus_evidence_to", "worker")
 
-  def evaluate_series_against_ontology(
-      self, series_list: list[dict[str, Any]]
+  def evaluate_sheaf_coboundary(
+      self, sheaf_scalars: list[dict[str, Any]], tol_rel: float = 0.015
   ) -> list[AnomalyEvent]:
-    """Checks extracted deliverable columns/keys against 14 universal physical priors."""
+    """Cellular Sheaf coboundary check `||rho_A(s_A) - rho_B(s_B)||_rel <= tol_rel` across files."""
+    by_concept: dict[str, dict[str, tuple[str, float]]] = {}
+    ambiguous_file_concepts: set[tuple[str, str]] = set()
+    for item in sheaf_scalars or []:
+      cid = str(item.get("concept") or "")
+      fid = str(item.get("file_id") or "")
+      lbl = str(item.get("label") or fid)
+      if not cid or not fid or "register" in lbl.lower() or "finding" in lbl.lower():
+        continue
+      val = float(item.get("val", 0.0))
+      fmap = by_concept.setdefault(cid, {})
+      if fid in fmap:
+        prev_val = fmap[fid][1]
+        if abs(prev_val - val) / max(abs(prev_val), abs(val), 1.0) > 0.005:
+          # Same file holds multiple distinct scenarios/alternatives for this concept -> skip file
+          ambiguous_file_concepts.add((cid, fid))
+      else:
+        fmap[fid] = (f"{lbl}::{item.get('key', cid)}", val)
+
+    found: list[AnomalyEvent] = []
+    for cid, fmap in by_concept.items():
+      clean_entries = [
+          (fid, ref_lbl, v)
+          for fid, (ref_lbl, v) in fmap.items()
+          if (cid, fid) not in ambiguous_file_concepts
+      ]
+      if len(clean_entries) < 2:
+        continue
+      clean_entries.sort(key=lambda x: x[2])
+      lo_fid, lo_lbl, lo_v = clean_entries[0]
+      hi_fid, hi_lbl, hi_v = clean_entries[-1]
+      rel_coboundary = abs(hi_v - lo_v) / max(abs(hi_v), abs(lo_v), 1.0)
+      if rel_coboundary > tol_rel and abs(hi_v - lo_v) > 0.02:
+        self._add_edge(lo_fid, f"sheaf_coboundary_conflict:{cid}", hi_fid)
+        ev = AnomalyEvent(
+            kind="SHEAF_COBOUNDARY_DEFECT",
+            target=f"sheaf::{cid}",
+            detail=(
+                f"Cellular Sheaf cross-file coboundary mismatch on `{cid}`:"
+                f" `{lo_lbl}` = {lo_v:.6g} vs `{hi_lbl}` = {hi_v:.6g}"
+                f" (||delta^0 s||_rel = {rel_coboundary*100:.2f}% > {tol_rel*100:.1f}%)."
+                " Regenerate ALL deliverables from a single SSOT script so cross-file summaries match!"
+            ),
+            z_pop=4.8,
+            p_pop=1.6e-6,
+            surprisal_bits=19.25,
+        )
+        self._record_anomaly(ev)
+        found.append(ev)
+    return found
+
+  def evaluate_algebraic_violations(
+      self, raw_violations: list[dict[str, Any]]
+  ) -> list[AnomalyEvent]:
+    """Converts row-level dimensional/conservation homomorphism failures into AnomalyEvents."""
+    found: list[AnomalyEvent] = []
+    for v in (raw_violations or [])[:12]:
+      lbl = str(v.get("label") or "")
+      law = str(v.get("law") or "ALGEBRAIC_LAW")
+      row = int(v.get("row", 0))
+      det = str(v.get("detail") or "")
+      self._add_edge("worker", f"violates_{law.lower()}", lbl)
+      ev = AnomalyEvent(
+          kind="ALGEBRAIC_LAW_VIOLATION",
+          target=f"{lbl}::row{row}::{law}",
+          detail=f"Algebraic conservation violation ({law}): {det}",
+          z_pop=5.2,
+          p_pop=1.0e-6,
+          surprisal_bits=19.93,
+      )
+      self._record_anomaly(ev)
+      found.append(ev)
+    return found
+
+  def compute_polytope_slack_spectrum(self) -> PolytopeSlackSpectrum:
+    """Computes normalized utilization `eta_max` across active engineering capacity constraints."""
+    dcr_peaks: list[tuple[float, str]] = []
+    cliff_peaks: list[tuple[float, str]] = []
+    for target, info in self.observed_concepts.items():
+      cid = info.get("concept")
+      vmin = float(info.get("min", 0.0))
+      vmax = float(info.get("max", 0.0))
+      if cid == "utilization_dcr" and vmax > 0.0:
+        dcr_peaks.append((vmax, target))
+        cliff_peaks.append((vmax, target))
+      elif cid == "conduit_fill_pct" and vmax > 0.0:
+        eta_fill = vmax / 40.0
+        dcr_peaks.append((eta_fill, target))
+        cliff_peaks.append((eta_fill, target))
+      elif cid == "factor_of_safety" and vmin > 0.0:
+        cliff_peaks.append((1.0 / vmin, target))
+
+    if not cliff_peaks and not dcr_peaks:
+      spec = PolytopeSlackSpectrum(
+          regime="NO_ACTIVE_CONSTRAINTS",
+          peak_utilization=0.0,
+          min_slack=1.0,
+          governing_target="",
+          summary_note="",
+      )
+      self.last_slack_spectrum = spec
+      return spec
+
+    peak_eta, gov_target = max(cliff_peaks, key=lambda x: x[0])
+    min_slack = round(1.0 - peak_eta, 4)
+    if peak_eta > 0.975:
+      regime = "CLIFF_DANGER"
+      note = (
+          f"Polytope Slack-Spectrum CLIFF_DANGER: `{gov_target}` normalized utilization"
+          f" eta_max={peak_eta:.3f} (slack={min_slack*100:.2f}% < 2.5% from G=0 cliff)."
+          " Do NOT downsize further; verify exact safety margin!"
+      )
+    elif dcr_peaks and max(x[0] for x in dcr_peaks) < 0.50:
+      dcr_eta, dcr_gov = max(dcr_peaks, key=lambda x: x[0])
+      peak_eta, gov_target = dcr_eta, dcr_gov
+      min_slack = round(1.0 - peak_eta, 4)
+      regime = "UNDER_OPTIMIZED_NAIVE"
+      note = (
+          f"Polytope Slack-Spectrum UNDER_OPTIMIZED_NAIVE: peak utilization across governed schedules"
+          f" is only eta_max={peak_eta:.3f} (`{gov_target}`, >50% unused capacity slack)."
+          " Check Gate 5 (`O'`): evaluate lighter discrete standard sections while keeping max(DCR) <= 0.92!"
+      )
+    else:
+      regime = "WELL_CALIBRATED"
+      note = (
+          f"Polytope Slack-Spectrum WELL_CALIBRATED: governing `{gov_target}`"
+          f" eta_max={peak_eta:.3f} (slack={min_slack*100:.1f}%)."
+      )
+    spec = PolytopeSlackSpectrum(
+        regime=regime,
+        peak_utilization=round(peak_eta, 4),
+        min_slack=min_slack,
+        governing_target=gov_target,
+        summary_note=note,
+    )
+    self.last_slack_spectrum = spec
+    return spec
+
+  def evaluate_series_against_ontology(
+      self, payload: list[dict[str, Any]] | dict[str, Any]
+  ) -> list[AnomalyEvent]:
+    """Evaluates Interval Priors + Cellular Sheaf Coboundary + Algebraic Laws + Polytope Slack."""
+    if isinstance(payload, dict):
+      series_list = list(payload.get("series") or [])
+      sheaf_scalars = list(payload.get("sheaf_scalars") or [])
+      alg_violations = list(payload.get("algebraic_violations") or [])
+    else:
+      series_list = list(payload or [])
+      sheaf_scalars = []
+      alg_violations = []
+
+    self.observed_concepts.clear()
     found: list[AnomalyEvent] = []
     for item in series_list:
       col = str(item.get("col") or "").lower()
@@ -639,19 +1101,27 @@ class OntologyAgentGraph:
           self._record_anomaly(ev)
           found.append(ev)
         break
+
+    if sheaf_scalars:
+      found.extend(self.evaluate_sheaf_coboundary(sheaf_scalars))
+    if alg_violations:
+      found.extend(self.evaluate_algebraic_violations(alg_violations))
+    self.compute_polytope_slack_spectrum()
+    self.last_scan_anomalies = list(found)
     return found
 
   async def scan_deliverables(
       self, session: taskbridge.Session, changed_files: list[dict[str, Any]]
   ) -> list[AnomalyEvent]:
-    """Runs read-only deliverable quantity scan in task container (zero LLM tokens)."""
+    """Runs read-only Beyond-Graph deliverable scan in task container (zero LLM tokens)."""
     paths = [
         str(it["path"])
         for it in (changed_files or [])
         if it.get("path")
-        and str(it["path"]).lower().endswith((".zip", ".xlsx", ".xlsm", ".csv", ".json"))
+        and str(it["path"]).lower().endswith((".zip", ".xlsx", ".xlsm", ".csv", ".json", ".md"))
     ][:25]
     if not paths:
+      self.last_scan_anomalies = []
       return []
     b64 = base64.b64encode(ONTOLOGY_SCAN_SCRIPT.encode("utf-8")).decode("ascii")
     payload = json.dumps(paths)
@@ -663,9 +1133,9 @@ class OntologyAgentGraph:
       res = await session.exec(cmd, timeout_sec=25)
       if res.get("exit_code") != 0 or not res.get("output"):
         return []
-      raw = res["output"].strip()
-      series_list = json.loads(raw[raw.find("[") :])
-      return self.evaluate_series_against_ontology(series_list)
+      raw_line = res["output"].strip().splitlines()[-1]
+      parsed = json.loads(raw_line)
+      return self.evaluate_series_against_ontology(parsed)
     except Exception:
       return []
 
@@ -782,10 +1252,10 @@ class OntologyAgentGraph:
   def build_referee_prompt(self, instruction: str) -> str:
     """Builds a compact, surgical prompt for the Referee Specialist Sub-Agent."""
     splits_md = "\n".join(f"{i + 1}. {s}" for i, s in enumerate(self.last_round_splits[:3]))
-    phys_anoms = [a for a in self.anomalies if a.kind == "PHYSICAL_TAIL_ANOMALY"][-3:]
+    phys_anoms = [a for a in self.anomalies if a.kind in HARD_ONTOLOGY_DEFECT_KINDS][-3:]
     phys_md = (
-        "\n## Flagged Domain-Ontology Population Tail Anomalies\n"
-        + "\n".join(f"- {a.detail}" for a in phys_anoms)
+        "\n## Flagged Beyond-Graph Ontology / Sheaf / Conservation Anomalies\n"
+        + "\n".join(f"- [{a.kind}] {a.detail}" for a in phys_anoms)
         if phys_anoms
         else ""
     )
@@ -813,37 +1283,64 @@ class OntologyAgentGraph:
     if ruling_text.strip():
       self.arbitrated_rulings.append(ruling_text.strip()[:2200])
 
-  def render_verifier_ontology_brief(self, recent_phys: list[AnomalyEvent]) -> str:
-    """Compact append-only ontology rarity brief for Verifier startup (0 tokens if normal)."""
-    if not recent_phys and not self.locked_verified_targets:
+  def render_verifier_ontology_brief(
+      self, recent_phys: list[AnomalyEvent], *, allow_o_prime_probe: bool = True
+  ) -> str:
+    """Compact append-only Beyond-Graph Ontology brief for Verifier startup (0 tokens if normal)."""
+    slack = self.last_slack_spectrum
+    show_slack = (
+        slack.regime == "CLIFF_DANGER"
+        or (slack.regime == "UNDER_OPTIMIZED_NAIVE" and allow_o_prime_probe)
+    )
+    if not recent_phys and not self.locked_verified_targets and not show_slack:
       return ""
-    lines = ["## Domain-Ontology & Population-Rarity Pre-Check"]
+    lines = ["## Beyond-Graph Ontology (Sheaf, Conservation & Polytope Slack) Pre-Check"]
     if recent_phys:
-      lines.append("- **RARE PHYSICAL TAIL ANOMALIES DETECTED ON DISK (verify units & equations FIRST!)**:")
-      for ev in recent_phys[:5]:
-        lines.append(f"  * [surprisal={ev.surprisal_bits:.1f}b] {ev.detail}")
+      lines.append(
+          "- **DETERMINISTIC ONTOLOGY / SHEAF / ALGEBRAIC DEFECTS DETECTED ON DISK (verify FIRST!)**:"
+      )
+      for ev in recent_phys[:6]:
+        lines.append(f"  * [{ev.kind} | surprisal={ev.surprisal_bits:.1f}b] {ev.detail}")
+    if show_slack and slack.summary_note:
+      lines.append(f"- **{slack.summary_note}**")
     if self.locked_verified_targets:
       locked_s = ", ".join(f"`{x}`" for x in sorted(self.locked_verified_targets)[:10])
       lines.append(f"- **Previously Corroborated Deliverables/Sheets**: {locked_s}")
     return "\n".join(lines)
 
-  def render_worker_feedback_card(self) -> str:
-    """Append-only Ontology & Agent-Graph feedback block for Worker Fix round (KV-cache safe)."""
-    phys_anoms = [a for a in self.anomalies if a.kind == "PHYSICAL_TAIL_ANOMALY"][-4:]
-    if not self.locked_verified_targets and not self.arbitrated_rulings and not phys_anoms:
+  def render_worker_feedback_card(self, *, allow_o_prime_probe: bool = False) -> str:
+    """Append-only Beyond-Graph Ontology & Agent-Graph feedback block for Worker Fix round."""
+    hard_anoms = [
+        a for a in (self.last_scan_anomalies or self.anomalies) if a.kind in HARD_ONTOLOGY_DEFECT_KINDS
+    ][-5:]
+    slack = self.last_slack_spectrum
+    show_slack = (
+        slack.regime == "CLIFF_DANGER"
+        or (slack.regime == "UNDER_OPTIMIZED_NAIVE" and allow_o_prime_probe)
+    )
+    if (
+        not self.locked_verified_targets
+        and not self.arbitrated_rulings
+        and not hard_anoms
+        and not show_slack
+    ):
       return ""
     lines = [
-        "## [Ontology & Population-Rarity Feedback — Act Precisely Without Regressing Locked Items]"
+        "## [Beyond-Graph Ontology & Epistemic Feedback — Act Precisely Without Regressing Locked Items]"
     ]
     if self.locked_verified_targets:
       locked_s = ", ".join(f"`{x}`" for x in sorted(self.locked_verified_targets)[:12])
       lines.append(
           f"- **LOCKED VERIFIED SUBGRAPH (DO NOT REGRESS OR DELETE COLUMNS/ROWS)**: {locked_s}"
       )
-    if phys_anoms:
-      lines.append("- **DOMAIN-ONTOLOGY POPULATION TAIL ANOMALIES (`p_pop < 1%` — check unit scale / formula!)**:")
-      for a in phys_anoms:
-        lines.append(f"  * {a.detail}")
+    if hard_anoms:
+      lines.append(
+          "- **ONTOLOGY / CELLULAR-SHEAF / ALGEBRAIC CONSERVATION DEFECTS ON DISK (fix in SSOT script!)**:"
+      )
+      for a in hard_anoms:
+        lines.append(f"  * [{a.kind}] {a.detail}")
+    if show_slack and slack.summary_note:
+      lines.append(f"- **{slack.summary_note}**")
     if self.arbitrated_rulings:
       lines.append(
           "- **INDEPENDENT REFEREE ARBITRATION ON DISPUTED CLAUSE(S) (treat verbatim primary-source ruling below as authoritative!)**:\n"
@@ -853,12 +1350,15 @@ class OntologyAgentGraph:
 
   def trace_summary(self) -> str:
     phys_n = sum(1 for a in self.anomalies if a.kind == "PHYSICAL_TAIL_ANOMALY")
+    sheaf_n = sum(1 for a in self.anomalies if a.kind == "SHEAF_COBOUNDARY_DEFECT")
+    alg_n = sum(1 for a in self.anomalies if a.kind == "ALGEBRAIC_LAW_VIOLATION")
     split_n = sum(1 for a in self.anomalies if a.kind == "EPISTEMIC_SPLIT")
     traj_n = sum(1 for a in self.anomalies if a.kind == "TRAJECTORY_TAIL_ANOMALY")
     n_pop = int(POPULATION_TRAJECTORY_PRIORS["n_population"])
     return (
         f"og_trace: n_pop={n_pop} | agents={len(self.agents)} | concepts={len(self.observed_concepts)} | "
-        f"locked={len(self.locked_verified_targets)} | phys_tail={phys_n} | "
+        f"locked={len(self.locked_verified_targets)} | phys_tail={phys_n} | sheaf={sheaf_n} | "
+        f"alg={alg_n} | polytope={self.last_slack_spectrum.regime}({self.last_slack_spectrum.peak_utilization:.2f}) | "
         f"splits={split_n} | traj_tail={traj_n} | referee={self.referee_calls_used} | "
         f"max_surprisal={self.max_surprisal_bits:.1f}b"
     )
