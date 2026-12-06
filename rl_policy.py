@@ -42,6 +42,9 @@ STATE_DIM = 8
 DEFAULT_BETA_PESSIMISM = 0.08
 DEFAULT_ONLINE_ETA = 0.35
 RRSI_DECAY_GAMMA = 0.58
+C3A_RESIDUAL_CAP = 0.45
+C3A_OOD_SURPRISAL_CEILING = 9.5
+C3A_OOD_SURPRISAL_TAU = 1.5
 
 
 @dataclass(frozen=True)
@@ -200,6 +203,50 @@ class RLDecision:
   mean_adv: float
   uncertainty: float
   phi: list[float]
+  ood_gate: float = 1.0
+
+
+def compute_c3a_ood_gate(
+    raw_surprisal_bits: float | None,
+    *,
+    r0_bits: float = C3A_OOD_SURPRISAL_CEILING,
+    tau_bits: float = C3A_OOD_SURPRISAL_TAU,
+) -> float:
+  """Smooth high-ceiling OOD fallback gate `g_OOD(s) = sigmoid(-(s - r0)/tau)` (from C3a ST-GNN).
+
+  Preserves ~100% learned contextual bandit modulation across normal trajectories and
+  moderate epistemic splits (`s <= 6.0` bits -> `g_OOD >= 0.91`), while smoothly falling
+  back to the physics/structural prior baseline during extreme OOD excursions (`s >= 15` bits).
+  """
+  if raw_surprisal_bits is None or raw_surprisal_bits <= 0.0:
+    return 1.0
+  x = (float(raw_surprisal_bits) - float(r0_bits)) / max(0.25, float(tau_bits))
+  if x >= 20.0:
+    return 0.0
+  if x <= -20.0:
+    return 1.0
+  return round(1.0 / (1.0 + math.exp(x)), 4)
+
+
+def _structural_prior_advantage(
+    phi: list[float], action: str, *, allow_referee: bool
+) -> float:
+  """Deterministic structural baseline `A_prior(s, a)` when `g_OOD -> 0` under extreme OOD."""
+  is_round0 = phi[4] <= 0.05
+  is_large_or_struct = (phi[1] >= 0.35) or (phi[2] >= 0.5)
+  has_locked = phi[5] >= 0.20
+  low_time = phi[7] <= 0.25
+  if is_round0:
+    if is_large_or_struct:
+      return 0.12 if action == "DEEP_REDTEAM_AUDIT" else 0.0
+    return 0.10 if action == "PARETO_FAST_CONVERGE" else 0.0
+  if low_time:
+    return 0.12 if action == "PARETO_FAST_CONVERGE" else 0.0
+  if allow_referee and phi[6] >= 0.60:
+    return 0.12 if action == "REFEREE_ARBITRATED_FIX" else 0.0
+  if has_locked:
+    return 0.12 if action == "SURGICAL_G1_LOCK" else 0.0
+  return 0.08 if action == "SURGICAL_G1_LOCK" else 0.0
 
 
 @dataclass(frozen=True)
@@ -351,7 +398,9 @@ class ParetoRLController:
       phi: list[float],
       *,
       allow_referee: bool = True,
+      raw_surprisal_bits: float | None = None,
   ) -> RLDecision:
+    g_ood = compute_c3a_ood_gate(raw_surprisal_bits)
     candidates = [
         a for a in ACTION_SPECS if (allow_referee or a != "REFEREE_ARBITRATED_FIX")
     ]
@@ -360,10 +409,16 @@ class ParetoRLController:
       post = LIVE_RL_POSTERIORS[a]
       th = post["theta"]
       sg = post["sigma"]
-      mu = _dot(th, phi)
+      raw_mu = _dot(th, phi)
+      if raw_surprisal_bits is None:
+        mu = raw_mu
+      else:
+        bounded_mu = C3A_RESIDUAL_CAP * math.tanh(raw_mu / C3A_RESIDUAL_CAP)
+        prior_mu = _structural_prior_advantage(phi, a, allow_referee=allow_referee)
+        mu = (1.0 - g_ood) * prior_mu + g_ood * bounded_mu
       quad = _dot(phi, _mat_vec(sg, phi))
       unc = math.sqrt(max(0.0, quad))
-      alcb = mu - self.beta * unc
+      alcb = mu - self.beta * (g_ood * unc)
       dec = RLDecision(
           action=a,
           spec=ACTION_SPECS[a],
@@ -371,6 +426,7 @@ class ParetoRLController:
           mean_adv=round(mu, 4),
           uncertainty=round(unc, 4),
           phi=list(phi),
+          ood_gate=g_ood,
       )
       if best_dec is None or dec.a_lcb > best_dec.a_lcb:
         best_dec = dec
@@ -393,7 +449,8 @@ class ParetoRLController:
         cache_hit_ratio=cache_hit_ratio,
         round_cost_norm=round_cost_norm,
     )
-    update_posterior_online(decision.action, decision.phi, adv)
+    eff_eta = DEFAULT_ONLINE_ETA * max(0.05, float(decision.ood_gate))
+    update_posterior_online(decision.action, decision.phi, adv, eta=eff_eta)
     self.session_updates += 1
     self.last_intrinsic_adv = adv
     return adv
@@ -429,7 +486,7 @@ class ParetoRLController:
 
   def trace_summary(self) -> str:
     last_s = (
-        f"{self.decisions[-1].action}(a_lcb={self.decisions[-1].a_lcb:+.3f},u={self.decisions[-1].uncertainty:.3f})"
+        f"{self.decisions[-1].action}(a_lcb={self.decisions[-1].a_lcb:+.3f},u={self.decisions[-1].uncertainty:.3f},g_ood={self.decisions[-1].ood_gate:.2f})"
         if self.decisions
         else "none"
     )

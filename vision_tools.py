@@ -614,6 +614,163 @@ DXF_UNITS = {
     6: "meters",
 }
 
+_EQUIP_TAG_RE = re.compile(
+    r"^[A-Z]{1,6}[-_][A-Z0-9]{1,8}(?:[-_][A-Z0-9]{1,6})?$"
+)
+_GENERIC_BLOCK_RE = re.compile(
+    r"^(?:title|border|north|arrow|legend|scale|grid|rev|note|detail|section|logo|stamp|\*u|\*d)",
+    re.I,
+)
+
+
+def _pt_seg_dist(
+    px: float, py: float, ax: float, ay: float, bx: float, by: float
+) -> float:
+  dx, dy = bx - ax, by - ay
+  l2 = dx * dx + dy * dy
+  if l2 <= 1e-12:
+    return math.hypot(px - ax, py - ay)
+  t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
+  return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def build_dxf_schematic_graph(
+    equip_nodes: list[tuple[str, float, float, str]],
+    polylines: list[tuple[list[tuple[float, float]], str]],
+    drawing_span: float,
+) -> dict[str, Any]:
+  """Reconstructs equipment-to-equipment CAD topology via MOF-style proximity snapping & contraction."""
+  if len(equip_nodes) < 2 or not polylines or drawing_span <= 1e-6:
+    return {"edges": [], "components": []}
+
+  # Deduplicate co-located identical equipment tags
+  dedup_equip: list[tuple[str, float, float, str]] = []
+  dedup_r = drawing_span * 0.02
+  for lbl, x, y, lyr in equip_nodes[:160]:
+    if any(
+        lbl == elbl and math.hypot(x - ex, y - ey) <= dedup_r
+        for elbl, ex, ey, _ in dedup_equip
+    ):
+      continue
+    dedup_equip.append((lbl, x, y, lyr))
+  if len(dedup_equip) < 2:
+    return {"edges": [], "components": []}
+
+  # Filter out giant sheet-border polylines (>75% of full drawing span on both axes)
+  valid_polys: list[tuple[list[tuple[float, float]], str]] = []
+  for pts, lyr in polylines[:1200]:
+    if len(pts) < 2:
+      continue
+    pxs = [p[0] for p in pts]
+    pys = [p[1] for p in pts]
+    if (max(pxs) - min(pxs)) > 0.78 * drawing_span and (max(pys) - min(pys)) > 0.78 * drawing_span:
+      continue
+    valid_polys.append((pts, lyr))
+  if not valid_polys:
+    return {"edges": [], "components": []}
+
+  wire_tol = max(1e-3, drawing_span * 0.010)
+  equip_tol = max(wire_tol * 1.5, drawing_span * 0.038)
+
+  n_poly = len(valid_polys)
+  poly_bboxes = [
+      (
+          min(p[0] for p in pts) - wire_tol,
+          min(p[1] for p in pts) - wire_tol,
+          max(p[0] for p in pts) + wire_tol,
+          max(p[1] for p in pts) + wire_tol,
+      )
+      for pts, _ in valid_polys
+  ]
+  poly_adj: list[set[int]] = [set() for _ in range(n_poly)]
+
+  def _polys_touch(i: int, j: int) -> bool:
+    bi, bj = poly_bboxes[i], poly_bboxes[j]
+    if bi[2] < bj[0] or bj[2] < bi[0] or bi[3] < bj[1] or bj[3] < bi[1]:
+      return False
+    pts_i = valid_polys[i][0]
+    pts_j = valid_polys[j][0]
+    # Check endpoint-to-segment (catches T-junctions on busbars/headers!)
+    for px, py in (pts_i[0], pts_i[-1]):
+      for a, b in zip(pts_j, pts_j[1:]):
+        if _pt_seg_dist(px, py, a[0], a[1], b[0], b[1]) <= wire_tol:
+          return True
+    for px, py in (pts_j[0], pts_j[-1]):
+      for a, b in zip(pts_i, pts_i[1:]):
+        if _pt_seg_dist(px, py, a[0], a[1], b[0], b[1]) <= wire_tol:
+          return True
+    return False
+
+  for i in range(n_poly):
+    for j in range(i + 1, n_poly):
+      if _polys_touch(i, j):
+        poly_adj[i].add(j)
+        poly_adj[j].add(i)
+
+  # Map each equipment node to all touched polylines
+  equip_polys: list[set[int]] = [set() for _ in range(len(dedup_equip))]
+  poly_equips: list[list[int]] = [[] for _ in range(n_poly)]
+  for e_idx, (_, ex, ey, _) in enumerate(dedup_equip):
+    for p_idx, (pts, _) in enumerate(valid_polys):
+      bx0, by0, bx1, by1 = poly_bboxes[p_idx]
+      if ex < bx0 - equip_tol or ex > bx1 + equip_tol or ey < by0 - equip_tol or ey > by1 + equip_tol:
+        continue
+      if any(
+          _pt_seg_dist(ex, ey, a[0], a[1], b[0], b[1]) <= equip_tol
+          for a, b in zip(pts, pts[1:])
+      ):
+        equip_polys[e_idx].add(p_idx)
+        poly_equips[p_idx].append(e_idx)
+
+  # Contract intermediate unlabeled wire/pipe segments (BFS up to 6 wire hops, stopping at first equipment hits)
+  edges_seen: set[tuple[str, str]] = set()
+  edges_out: list[tuple[str, str, str]] = []
+  eq_adj: dict[str, set[str]] = {lbl: set() for lbl, _, _, _ in dedup_equip}
+
+  for e_src, (src_lbl, _, _, _) in enumerate(dedup_equip):
+    visited_p = set(equip_polys[e_src])
+    queue = [(p0, 0) for p0 in equip_polys[e_src]]
+    while queue:
+      p_cur, depth = queue.pop(0)
+      lyr_name = valid_polys[p_cur][1]
+      hit_other = False
+      for e_dst in poly_equips[p_cur]:
+        dst_lbl = dedup_equip[e_dst][0]
+        if dst_lbl != src_lbl:
+          hit_other = True
+          pair = (min(src_lbl, dst_lbl), max(src_lbl, dst_lbl))
+          if pair not in edges_seen:
+            edges_seen.add(pair)
+            edges_out.append((src_lbl, dst_lbl, lyr_name))
+            eq_adj.setdefault(src_lbl, set()).add(dst_lbl)
+            eq_adj.setdefault(dst_lbl, set()).add(src_lbl)
+      if not hit_other and depth < 6:
+        for p_nxt in poly_adj[p_cur]:
+          if p_nxt not in visited_p:
+            visited_p.add(p_nxt)
+            queue.append((p_nxt, depth + 1))
+
+  # Connected equipment components
+  comp_visited: set[str] = set()
+  components: list[list[str]] = []
+  for lbl, _, _, _ in dedup_equip:
+    if lbl in comp_visited or not eq_adj.get(lbl):
+      continue
+    comp = []
+    q = [lbl]
+    comp_visited.add(lbl)
+    while q:
+      cur = q.pop(0)
+      comp.append(cur)
+      for nb in sorted(eq_adj.get(cur, ())):
+        if nb not in comp_visited:
+          comp_visited.add(nb)
+          q.append(nb)
+    if len(comp) >= 2:
+      components.append(comp)
+
+  return {"edges": edges_out[:30], "components": components[:10]}
+
 
 async def inspect_dxf(
     session: taskbridge.Session,
@@ -641,6 +798,8 @@ async def inspect_dxf(
   dims: list[str] = []
   xs: list[float] = []
   ys: list[float] = []
+  equip_nodes: list[tuple[str, float, float, str]] = []
+  polylines: list[tuple[list[tuple[float, float]], str]] = []
 
   def _add_pt(pt: Any) -> None:
     try:
@@ -663,27 +822,41 @@ async def inspect_dxf(
       s, e = ent.dxf.start, ent.dxf.end
       _add_pt(s); _add_pt(e)
       layer_lengths[ent_layer] += math.dist((s[0], s[1]), (e[0], e[1]))
+      polylines.append(([(float(s[0]), float(s[1])), (float(e[0]), float(e[1]))], ent_layer))
     elif dxftype == "LWPOLYLINE":
-      pts = [(p[0], p[1]) for p in ent.get_points("xy")]
+      pts = [(float(p[0]), float(p[1])) for p in ent.get_points("xy")]
       for p in pts:
         _add_pt(p)
       for a, b in zip(pts, pts[1:]):
         layer_lengths[ent_layer] += math.dist(a, b)
       if ent.closed and len(pts) > 2:
         layer_lengths[ent_layer] += math.dist(pts[-1], pts[0])
+        polylines.append((pts + [pts[0]], ent_layer))
+      elif len(pts) >= 2:
+        polylines.append((pts, ent_layer))
     elif dxftype == "INSERT":
       bname = str(ent.dxf.name)
       block_counts[f"{bname} ({ent_layer})"] += 1
       _add_pt(ent.dxf.insert)
+      ix, iy = float(ent.dxf.insert[0]), float(ent.dxf.insert[1])
+      picked_tag = ""
       for attrib in getattr(ent, "attribs", []):
         t = str(attrib.dxf.text or "").strip()
         if t and len(texts) < max_texts:
           texts.append(f"[{ent_layer}|ATTRIB:{attrib.dxf.tag}] {t}")
+        if not picked_tag and t and len(t) <= 24 and _EQUIP_TAG_RE.match(t.upper()):
+          picked_tag = t.upper()
+      if not picked_tag and bname and not _GENERIC_BLOCK_RE.search(bname) and len(bname) <= 24:
+        picked_tag = bname
+      if picked_tag:
+        equip_nodes.append((picked_tag, ix, iy, ent_layer))
     elif dxftype == "TEXT":
       t = str(ent.dxf.text or "").strip()
       _add_pt(ent.dxf.insert)
       if t and len(texts) < max_texts:
         texts.append(f"[{ent_layer}|TEXT] {t}")
+      if t and len(t) <= 22 and _EQUIP_TAG_RE.match(t.upper()):
+        equip_nodes.append((t.upper(), float(ent.dxf.insert[0]), float(ent.dxf.insert[1]), ent_layer))
     elif dxftype == "MTEXT":
       try:
         t = str(ent.plain_text() or "").strip().replace("\n", " / ")
@@ -692,6 +865,9 @@ async def inspect_dxf(
       _add_pt(ent.dxf.insert)
       if t and len(texts) < max_texts:
         texts.append(f"[{ent_layer}|MTEXT] {t[:180]}")
+      first_tok = t.split("/")[0].strip()
+      if first_tok and len(first_tok) <= 22 and _EQUIP_TAG_RE.match(first_tok.upper()):
+        equip_nodes.append((first_tok.upper(), float(ent.dxf.insert[0]), float(ent.dxf.insert[1]), ent_layer))
     elif dxftype == "DIMENSION":
       try:
         meas = ent.get_measurement()
@@ -728,6 +904,17 @@ async def inspect_dxf(
     lines.append(f"\nText / MTEXT / Attributes ({len(texts)} shown):")
     for t in texts[:max_texts]:
       lines.append(f"  - {t}")
+  if xs and ys and equip_nodes and polylines:
+    d_span = max(max(xs) - min(xs), max(ys) - min(ys), 1.0)
+    topo = build_dxf_schematic_graph(equip_nodes, polylines, d_span)
+    if topo["edges"]:
+      lines.append(
+          f"\n### Reconstructed CAD Schematic Connectivity ({len(topo['edges'])} edges, {len(topo['components'])} connected sub-network(s)):"
+      )
+      for comp in topo["components"][:6]:
+        lines.append("  - Sub-network: " + " <-> ".join(f"`{n}`" for n in comp[:16]))
+      for u, v, lyr in topo["edges"][:20]:
+        lines.append(f"  - `{u}` <--[{lyr}]--> `{v}`")
   return "\n".join(lines)
 
 
@@ -1169,6 +1356,36 @@ except ImportError as exc:
     print(json.dumps({"error": f"ifcopenshell unavailable: {exc}"}))
     raise SystemExit(0)
 
+try:
+    import numpy as np
+    HAS_NUMPY_3D = True
+except ImportError:
+    HAS_NUMPY_3D = False
+
+def _sample_surface_pts(verts, faces, max_pts=220):
+    if not HAS_NUMPY_3D:
+        return None
+    v = np.asarray(verts, dtype=np.float64).reshape(-1, 3)
+    if len(v) == 0:
+        return None
+    if not faces or len(faces) < 3:
+        if len(v) > max_pts:
+            idx = np.linspace(0, len(v) - 1, max_pts, dtype=int)
+            return v[idx]
+        return v
+    f = np.asarray(faces, dtype=np.int32).reshape(-1, 3)
+    v0, v1, v2 = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    centroids = (v0 + v1 + v2) / 3.0
+    bary = [centroids]
+    for wu, wv in ((0.18, 0.18), (0.64, 0.18), (0.18, 0.64), (0.45, 0.45), (0.50, 0.0), (0.0, 0.50), (0.50, 0.50)):
+        ww = 1.0 - wu - wv
+        bary.append(wu * v0 + wv * v1 + ww * v2)
+    pts = np.vstack([v] + bary)
+    if len(pts) > max_pts:
+        idx = np.linspace(0, len(pts) - 1, max_pts, dtype=int)
+        pts = pts[idx]
+    return pts
+
 model = ifcopenshell.open(path)
 settings = ifcopenshell.geom.settings()
 settings.set(settings.USE_WORLD_COORDS, True)
@@ -1188,6 +1405,7 @@ MEP = {
 }
 
 boxes = []
+surf_pts = []
 z_bands = {}
 counts = {}
 subtypes = {}
@@ -1205,6 +1423,7 @@ for elem in model.by_type("IfcProduct"):
     try:
         shape = ifcopenshell.geom.create_shape(settings, elem)
         verts = shape.geometry.verts
+        faces = getattr(shape.geometry, "faces", None)
         if not verts or len(verts) < 9:
             continue
         xs, ys, zs = verts[0::3], verts[1::3], verts[2::3]
@@ -1212,6 +1431,7 @@ for elem in model.by_type("IfcProduct"):
         nm = str(getattr(elem, "Name", None) or getattr(elem, "Tag", None) or elem.GlobalId)[:48]
         grp = "struct" if cls in STRUCT else ("mep" if cls in MEP else cls)
         boxes.append((cls, nm, grp, bb))
+        surf_pts.append(_sample_surface_pts(verts, faces))
         if cls not in z_bands:
             z_bands[cls] = [bb[2], bb[5]]
         else:
@@ -1220,38 +1440,52 @@ for elem in model.by_type("IfcProduct"):
     except Exception:
         continue
 
+def _true_surf_dist(i, j):
+    if not HAS_NUMPY_3D or surf_pts[i] is None or surf_pts[j] is None:
+        return 0.0
+    pa, pb = surf_pts[i], surf_pts[j]
+    d2 = np.sum((pa[:, None, :] - pb[None, :, :]) ** 2, axis=-1)
+    return float(np.sqrt(np.min(d2)))
+
 tol = 0.002 - clearance_m
 clashes = []
+aabb_false_filtered = 0
 for i in range(len(boxes)):
     c1, n1, g1, b1 = boxes[i]
     for j in range(i + 1, len(boxes)):
         c2, n2, g2, b2 = boxes[j]
         if not ((g1 == "mep" and g2 == "struct") or (g2 == "mep" and g1 == "struct") or (g1 == "mep" and g2 == "mep")):
             continue
-        # For same-class MEP pairs, check solid interpenetration (> 2 mm on all 3 axes)
-        # even when clearance_m > 0, plus stacked vertical gap violations when clearance_m > 0.
         if c1 == c2:
             ox = min(b1[3], b2[3]) - max(b1[0], b2[0])
             oy = min(b1[4], b2[4]) - max(b1[1], b2[1])
             oz = min(b1[5], b2[5]) - max(b1[2], b2[2])
             if ox > 0.002 and oy > 0.002 and oz > 0.002:
+                sdist = _true_surf_dist(i, j)
+                if sdist > 0.14:
+                    aabb_false_filtered += 1
+                    continue
                 clashes.append({
                     "a": f"{c1}({n1})",
                     "b": f"{c2}({n2})",
                     "overlap_m": [round(ox, 4), round(oy, 4), round(oz, 4)],
+                    "surf_dist_mm": round(sdist * 1000.0, 1),
                     "z_m": [round(max(b1[2], b2[2]), 3), round(min(b1[5], b2[5]), 3)],
                 })
             elif clearance_m > 0 and ox > 0.05 and oy > 0.05 and -clearance_m < oz <= 0.002:
+                sdist = _true_surf_dist(i, j)
+                if sdist > clearance_m + 0.10:
+                    aabb_false_filtered += 1
+                    continue
                 clashes.append({
                     "a": f"{c1}({n1})",
                     "b": f"{c2}({n2})",
                     "overlap_m": [round(ox, 4), round(oy, 4), round(oz, 4)],
+                    "surf_dist_mm": round(sdist * 1000.0, 1),
                     "z_m": [round(min(b1[5], b2[5]), 3), round(max(b1[2], b2[2]), 3)],
                 })
             if len(clashes) >= 40:
                 break
-            continue
-        if not ((g1 == "mep" and g2 == "struct") or (g2 == "mep" and g1 == "struct") or (g1 == "mep" and g2 == "mep")):
             continue
         ox = min(b1[3], b2[3]) - max(b1[0], b2[0])
         if ox <= tol:
@@ -1262,10 +1496,15 @@ for i in range(len(boxes)):
         oz = min(b1[5], b2[5]) - max(b1[2], b2[2])
         if oz <= tol:
             continue
+        sdist = _true_surf_dist(i, j)
+        if sdist > max(0.14, clearance_m + 0.08):
+            aabb_false_filtered += 1
+            continue
         clashes.append({
             "a": f"{c1}({n1})",
             "b": f"{c2}({n2})",
             "overlap_m": [round(ox, 4), round(oy, 4), round(oz, 4)],
+            "surf_dist_mm": round(sdist * 1000.0, 1),
             "z_m": [round(max(b1[2], b2[2]), 3), round(min(b1[5], b2[5]), 3)],
         })
         if len(clashes) >= 40:
@@ -1273,8 +1512,54 @@ for i in range(len(boxes)):
     if len(clashes) >= 40:
         break
 
-# Also compute universal BIM vertical clearance summary (lowest MEP soffit vs floor slab,
-# and tightest vertical gaps between horizontally overlapping MEP elements)
+# MOF-inspired 3D MEP Coordination-Degree & Connected-Components Topology (pure numpy + BFS, zero scipy required!)
+mep_indices = [idx for idx, (_, _, grp, _) in enumerate(boxes) if grp == "mep"]
+mep_topology = {}
+if HAS_NUMPY_3D and len(mep_indices) >= 2:
+    nm_mep = len(mep_indices)
+    adj_list = [[] for _ in range(nm_mep)]
+    for a_i in range(nm_mep):
+        gi = mep_indices[a_i]
+        bi = boxes[gi][3]
+        for b_i in range(a_i + 1, nm_mep):
+            gj = mep_indices[b_i]
+            bj = boxes[gj][3]
+            if (bi[0] - bj[3]) > 0.06 or (bj[0] - bi[3]) > 0.06 or (bi[1] - bj[4]) > 0.06 or (bj[1] - bi[4]) > 0.06 or (bi[2] - bj[5]) > 0.06 or (bj[2] - bi[5]) > 0.06:
+                continue
+            if _true_surf_dist(gi, gj) <= 0.045:
+                adj_list[a_i].append(b_i)
+                adj_list[b_i].append(a_i)
+    seen_m = [False] * nm_mep
+    n_comp = 0
+    for start_m in range(nm_mep):
+        if seen_m[start_m]:
+            continue
+        n_comp += 1
+        q_m = [start_m]
+        seen_m[start_m] = True
+        while q_m:
+            cur_m = q_m.pop()
+            for nb_m in adj_list[cur_m]:
+                if not seen_m[nb_m]:
+                    seen_m[nb_m] = True
+                    q_m.append(nb_m)
+    degs = [len(nb) for nb in adj_list]
+    floating = [
+        f"{boxes[mep_indices[k]][0]}({boxes[mep_indices[k]][1]})"
+        for k in range(nm_mep)
+        if degs[k] == 0 and boxes[mep_indices[k]][0] in ("IfcPipeSegment", "IfcDuctSegment", "IfcCableCarrierSegment")
+    ]
+    mep_topology = {
+        "mep_elements": nm_mep,
+        "connected_components": n_comp,
+        "deg0_isolated": sum(1 for d in degs if d == 0),
+        "deg1_terminal": sum(1 for d in degs if d == 1),
+        "deg2_run": sum(1 for d in degs if d == 2),
+        "deg3plus_branch": sum(1 for d in degs if d >= 3),
+        "floating_segments": floating[:12],
+    }
+
+# Universal BIM vertical clearance summary
 vert_gaps = []
 mep_boxes = [(c, nm, b) for c, nm, g, b in boxes if g == "mep"]
 for i in range(len(mep_boxes)):
@@ -1285,7 +1570,6 @@ for i in range(len(mep_boxes)):
         oy = min(b1[4], b2[4]) - max(b1[1], b2[1])
         if ox <= 0.05 or oy <= 0.05:
             continue
-        # Positive gap_z means vertically separated; negative means vertical overlap
         gap_z = max(b1[2] - b2[5], b2[2] - b1[5])
         if -0.02 <= gap_z <= 0.60:
             vert_gaps.append({
@@ -1305,6 +1589,82 @@ mep_z_mins = [b[2] for _, _, b in mep_boxes if b[2] > floor_z + 0.5]
 lowest_overhead_mep = round(min(mep_z_mins), 3) if mep_z_mins else None
 clear_headroom_m = round(lowest_overhead_mep - floor_z, 3) if lowest_overhead_mep is not None else None
 
+# MOF-inspired Pure-NumPy 3D Exact Clearance Field & Percolation Bottleneck Solver (`PLD` / `LCD`)
+percolation = {}
+struct_boxes = [b for _, _, g, b in boxes if g == "struct"]
+if HAS_NUMPY_3D and len(struct_boxes) >= 2:
+    gx0 = min(b[0] for b in struct_boxes)
+    gy0 = min(b[1] for b in struct_boxes)
+    gx1 = max(b[3] for b in struct_boxes)
+    gy1 = max(b[4] for b in struct_boxes)
+    gz0 = floor_z
+    gz1 = max(b[5] for b in struct_boxes)
+    sx, sy, sz = gx1 - gx0, gy1 - gy0, gz1 - gz0
+    if 1.0 <= sx <= 400.0 and 1.0 <= sy <= 400.0 and 1.2 <= sz <= 60.0:
+        nx, ny, nz = 36, 36, 18
+        xs_g = gx0 + (np.arange(nx) + 0.5) * (sx / nx)
+        ys_g = gy0 + (np.arange(ny) + 0.5) * (sy / ny)
+        zs_g = gz0 + (np.arange(nz) + 0.5) * (sz / nz)
+        XX, YY, ZZ = np.meshgrid(xs_g, ys_g, zs_g, indexing="ij")
+        # Initialize clearance bounded by floor and ceiling planes
+        clr = np.minimum(ZZ - gz0, gz1 - ZZ)
+        for cls_s, _, g_s, b in boxes:
+            if g_s != "struct" or cls_s in ("IfcSlab", "IfcRoof", "IfcFooting"):
+                continue
+            dx_b = np.maximum(0.0, np.maximum(b[0] - XX, XX - b[3]))
+            dy_b = np.maximum(0.0, np.maximum(b[1] - YY, YY - b[4]))
+            dz_b = np.maximum(0.0, np.maximum(b[2] - ZZ, ZZ - b[5]))
+            dist_box = np.sqrt(dx_b * dx_b + dy_b * dy_b + dz_b * dz_b)
+            inside = (XX >= b[0]) & (XX <= b[3]) & (YY >= b[1]) & (YY <= b[4]) & (ZZ >= b[2]) & (ZZ <= b[5])
+            dist_box[inside] = 0.0
+            clr = np.minimum(clr, dist_box)
+        max_r = float(np.max(clr))
+        if max_r > 0.01:
+            lcd_m = round(2.0 * max_r, 3)
+
+            def _percolates_3d(axis_idx, rad):
+                mask = clr >= rad
+                if axis_idx == 0:
+                    if not (np.any(mask[0, :, :]) and np.any(mask[-1, :, :])):
+                        return False
+                    vis = np.zeros_like(mask, dtype=bool)
+                    vis[0, :, :] = mask[0, :, :]
+                    q = list(zip(*np.nonzero(vis)))
+                else:
+                    if not (np.any(mask[:, 0, :]) and np.any(mask[:, -1, :])):
+                        return False
+                    vis = np.zeros_like(mask, dtype=bool)
+                    vis[:, 0, :] = mask[:, 0, :]
+                    q = list(zip(*np.nonzero(vis)))
+                while q:
+                    ix, iy, iz = q.pop()
+                    if (axis_idx == 0 and ix == nx - 1) or (axis_idx == 1 and iy == ny - 1):
+                        return True
+                    for dx_i, dy_i, dz_i in ((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1)):
+                        jx, jy, jz = ix + dx_i, iy + dy_i, iz + dz_i
+                        if 0 <= jx < nx and 0 <= jy < ny and 0 <= jz < nz and mask[jx, jy, jz] and not vis[jx, jy, jz]:
+                            vis[jx, jy, jz] = True
+                            q.append((jx, jy, jz))
+                return False
+
+            def _solve_pld(axis_idx):
+                if not _percolates_3d(axis_idx, 1e-3):
+                    return 0.0
+                lo, hi = 0.0, max_r
+                for _ in range(12):
+                    mid = 0.5 * (lo + hi)
+                    if _percolates_3d(axis_idx, mid):
+                        lo = mid
+                    else:
+                        hi = mid
+                return round(2.0 * lo, 3)
+
+            percolation = {
+                "lcd_max_cavity_m": lcd_m,
+                "pld_x_corridor_m": _solve_pld(0),
+                "pld_y_corridor_m": _solve_pld(1),
+            }
+
 print(json.dumps({
     "schema": model.schema,
     "counts": counts,
@@ -1315,7 +1675,10 @@ print(json.dumps({
     "lowest_overhead_mep_z_m": lowest_overhead_mep,
     "implied_clear_headroom_m": clear_headroom_m,
     "clash_count": len(clashes),
+    "aabb_false_clashes_filtered": aabb_false_filtered,
     "clashes": clashes,
+    "mep_topology": mep_topology,
+    "percolation_3d": percolation,
     "tightest_mep_vert_gaps": vert_gaps[:15],
 }, ensure_ascii=False))
 """
@@ -1359,6 +1722,24 @@ async def inspect_ifc(
     lines.append(
         f"Overhead MEP Clear Headroom: lowest overhead MEP soffit Z=`{data.get('lowest_overhead_mep_z_m')} m`"
         f" above floor top Z=`{data.get('floor_top_z_m')} m` -> **`{data.get('implied_clear_headroom_m')} m` clear height**"
+    )
+  perc = data.get("percolation_3d") or {}
+  if perc:
+    lines.append(
+        f"3D Free-Space Percolation (`PLD`/`LCD`): max unobstructed cavity `LCD={perc.get('lcd_max_cavity_m')} m` | "
+        f"X-corridor bottleneck `PLD_x={perc.get('pld_x_corridor_m')} m` | Y-corridor bottleneck `PLD_y={perc.get('pld_y_corridor_m')} m`"
+    )
+  mtopo = data.get("mep_topology") or {}
+  if mtopo:
+    fl_s = (
+        f" | ⚠️ FLOATING DISCONNECTED SEGMENTS: {', '.join(mtopo['floating_segments'][:6])}"
+        if mtopo.get("floating_segments")
+        else ""
+    )
+    lines.append(
+        f"MEP Network Topology: `{mtopo.get('connected_components')}` connected sub-network(s) across `{mtopo.get('mep_elements')}` elements "
+        f"(deg0_isolated={mtopo.get('deg0_isolated')}, deg1_terminal={mtopo.get('deg1_terminal')}, "
+        f"deg2_run={mtopo.get('deg2_run')}, deg3+_branch={mtopo.get('deg3plus_branch')}){fl_s}"
     )
   lines.append("\n### Entity Counts & Z-Elevation Bands (meters):")
   counts = data.get("counts") or {}

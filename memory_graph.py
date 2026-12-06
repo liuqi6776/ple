@@ -75,6 +75,63 @@ _UNIT_FACT_RE = re.compile(
     r"(kips?|kip|psf|plf|ksi|psi|kpa|mpa|pa|kva|kw|mw|kv|v|a|amps?|mm|cm|m|ft|in|gpm|gal|cfm|btu|hr|hrs|days?|yr|yrs|%|°[fc])\b",
     re.I,
 )
+_HIGH_SHOCK_DOC_RE = re.compile(
+    r"(?:addendum|rfi|directive|bulletin|errata|hold|change[_ -]?order|amendment|override)",
+    re.I,
+)
+
+# Multi-generation ETAS / Coulomb stress-transfer coupling DAG across engineering strata:
+ENGINEERING_COUPLING_DAG: dict[str, tuple[str, ...]] = {
+    "basis_criteria": ("loads_demands",),
+    "loads_demands": ("sizing_routing",),
+    "sizing_routing": ("margins_checks", "cost_lcc"),
+    "margins_checks": ("executive_package",),
+    "cost_lcc": ("executive_package",),
+    "executive_package": (),
+}
+
+_STRATUM_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("basis_criteria", r"sds|sd1|pg\b|snow|wind|ambient|voltage|redundan|occupan|seismic|criteria|addendum|rfi|directive"),
+    ("loads_demands", r"load|demand|kva|kw|mw|gpm|cfm|kip|psf|plf|kpa|moment|shear|flow"),
+    ("sizing_routing", r"size|awg|kcmil|conduit|pipe|duct|beam|deck|footing|route|ifc|dxf|fcstd"),
+    ("margins_checks", r"dcr|vd_pct|vdrop|fill|fos|safety|deflection|clash|head_ft|register"),
+    ("cost_lcc", r"cost|price|bom|capex|lcc|npv|estimate|subtotal|budget"),
+)
+
+
+def classify_engineering_stratum(key_or_ref: str) -> str:
+  low = str(key_or_ref or "").lower()
+  for stratum, pat in _STRATUM_PATTERNS:
+    if re.search(pat, low):
+      return stratum
+  return "loads_demands"
+
+
+def compute_neumann_cascade_chain(
+    origin_stratum: str, gamma: float = 0.72
+) -> list[tuple[int, str, float]]:
+  """Computes multi-generation `(gen_idx, stratum, stress_weight)` cascade via `(I - gamma A)^-1`."""
+  if origin_stratum not in ENGINEERING_COUPLING_DAG:
+    origin_stratum = "loads_demands"
+  visited: dict[str, tuple[int, float]] = {origin_stratum: (0, 1.0)}
+  frontier = [(origin_stratum, 0, 1.0)]
+  while frontier:
+    cur, gen, w = frontier.pop(0)
+    if gen >= 4:
+      continue
+    for nxt in ENGINEERING_COUPLING_DAG.get(cur, ()):
+      nw = round(w * gamma, 3)
+      prev = visited.get(nxt)
+      if prev is None or nw > prev[1]:
+        visited[nxt] = (gen + 1, nw)
+        frontier.append((nxt, gen + 1, nw))
+  out = [
+      (gen, st, wt)
+      for st, (gen, wt) in visited.items()
+      if gen >= 1
+  ]
+  out.sort(key=lambda x: (x[0], -x[2], x[1]))
+  return out
 
 
 def _normalize_stem_for_rev(basename: str) -> tuple[str, tuple[int, str] | None]:
@@ -163,6 +220,11 @@ class EngineeringMemoryGraph:
     self._last_card_turn: dict[str, int] = {}
     self.cards_injected: int = 0
     self.compactions_anchored: int = 0
+    self.cascade_events: list[dict[str, Any]] = []
+    self._pending_cascade_alert: str = ""
+    self._shock_window: list[tuple[int, float]] = []
+    self.foreshock_interventions: int = 0
+    self._last_foreshock_turn: int = -999
 
     for p in expected_deliverables or []:
       self.register_deliverable(p, status="planned")
@@ -279,6 +341,10 @@ class EngineeringMemoryGraph:
       prev.valid_until_turn = self.turn
       prev.superseded_by = fid
       self._add_edge(fid, "supersedes", prev.fact_id)
+      self.record_engineering_shock(
+          trigger=f"{norm_key}: {prev.value}->{val_s} {unit_s}".strip(),
+          origin_hint=f"{norm_key} {source}",
+      )
     self.facts.append(node)
     self.active_fact_by_key[norm_key] = node
     # Cap stored facts to keep memory compact
@@ -359,7 +425,13 @@ class EngineeringMemoryGraph:
             "read_file", "inspect_pdf_pages", "inspect_pdf_vectors", "inspect_image",
             "inspect_ifc", "inspect_spreadsheet", "inspect_docx", "inspect_dxf", "inspect_email",
         ):
+          was_unread = (p.strip().lower() in self.docs and not self.docs[p.strip().lower()].read)
           self._mark_doc_read(p)
+          if was_unread and _HIGH_SHOCK_DOC_RE.search(posixpath.basename(p)):
+            self.record_engineering_shock(
+                trigger=f"late high-authority doc `{posixpath.basename(p)}`",
+                origin_hint=posixpath.basename(p),
+            )
           if cname in ("inspect_spreadsheet", "inspect_ifc", "inspect_dxf"):
             self._extract_facts_from_text(res_txt, source=posixpath.basename(p), max_facts=2)
         elif cname in ("write_file", "edit_file"):
@@ -440,6 +512,79 @@ class EngineeringMemoryGraph:
 
     return self._selective_injection_card(current_pg_node=current_pg_node, stage_turns=stage_turns)
 
+  def record_engineering_shock(self, trigger: str, origin_hint: str) -> list[tuple[int, str, float]]:
+    """Propagates an ETAS/Neumann multi-generation stress cascade across downstream strata."""
+    origin = classify_engineering_stratum(origin_hint or trigger)
+    chain = compute_neumann_cascade_chain(origin)
+    if not chain:
+      return []
+    written_delivs = [
+        d for d in self.deliverables.values()
+        if d.status in ("written", "verified") and d.last_written_turn < self.turn
+    ]
+    for d in written_delivs:
+      d.status = "stale"
+      d.stale_reason = f"upstream shock `{trigger[:60]}` requires multi-hop cascade sync"
+      self._add_edge(posixpath.basename(d.path), "cascade_stale_from", origin)
+    ev = {
+        "turn": self.turn,
+        "trigger": trigger[:90],
+        "origin": origin,
+        "chain": chain,
+        "stale_delivs": [d.path for d in written_delivs],
+    }
+    self.cascade_events.append(ev)
+    if len(self.cascade_events) > 20:
+      self.cascade_events = self.cascade_events[-20:]
+    if written_delivs and self.turn - self._last_card_turn.get("cascade", -999) >= 25:
+      self._last_card_turn["cascade"] = self.turn
+      chain_s = " -> ".join(f"G{g}:{st}({wt:.2f})" for g, st, wt in chain[:4])
+      deliv_s = ", ".join(f"`{posixpath.basename(d.path)}`" for d in written_delivs[:4])
+      self._pending_cascade_alert = (
+          f"\n[ETAS Cascade Guard | Upstream Override `{trigger[:70]}`]: "
+          f"Propagate multi-generation update across {chain_s} and regenerate {deliv_s} from SSOT!"
+      )
+    return chain
+
+  def observe_foreshock_step(
+      self, executed: list[tuple[dict[str, Any], Any, str]]
+  ) -> str:
+    """Event-conditioned NESTORE / `b-more-positive` positive-difference error-escalation guard."""
+    if self.foreshock_interventions >= 2 or (self.turn - self._last_foreshock_turn) < 28:
+      return ""
+    step_sev = 0.0
+    for call, _, result in executed:
+      cname = str(call.get("name", ""))
+      rtxt = str(result or "")
+      low = rtxt.lower()
+      if rtxt.startswith("error:") or "timed out" in low:
+        step_sev = max(step_sev, 2.5 if "timed out" in low else 1.5)
+      elif cname == "bash" and (
+          "traceback (most recent call last)" in low
+          or re.search(r"\[exit code\s+[1-9]\d*\]", low)
+      ):
+        step_sev = max(step_sev, 2.0)
+    self._shock_window.append((self.turn, step_sev))
+    if len(self._shock_window) > 6:
+      self._shock_window = self._shock_window[-6:]
+    recent = [s for t, s in self._shock_window if self.turn - t <= 5]
+    nonzero = [s for s in recent if s >= 1.5]
+    if len(nonzero) < 3:
+      return ""
+    # Positive-difference `b-more-positive` escalation check: sustained/rising shock severity
+    pos_diffs = sum(
+        1 for i in range(len(recent) - 1) if recent[i + 1] >= recent[i] and recent[i + 1] >= 1.5
+    )
+    if pos_diffs >= 2 or sum(nonzero) >= 6.0:
+      self.foreshock_interventions += 1
+      self._last_foreshock_turn = self.turn
+      return (
+          "\n[NESTORE Foreshock Escalation Guard]: 3+ consecutive tool/solver errors detected in"
+          " the last 5 turns — pause blind retries, run a minimal <=35-line diagnostic check in"
+          " `/tmp/ple_work/` to inspect exact inputs/types/units, then rebuild cleanly!"
+      )
+    return ""
+
   def on_audit_result(
       self, audit_ok: bool, changed_files: list[Any], audit_md: str
   ) -> None:
@@ -466,6 +611,11 @@ class EngineeringMemoryGraph:
 
   def _selective_injection_card(self, *, current_pg_node: str, stage_turns: int) -> str:
     """Append-only 1-hop knowledge-graph reminder on high-leverage anomalies (with strict cooldown)."""
+    if self._pending_cascade_alert and self.cards_injected < 3:
+      alert = self._pending_cascade_alert
+      self._pending_cascade_alert = ""
+      self.cards_injected += 1
+      return alert
     if self.silent or self.cards_injected >= 2:
       return ""
     # 1. Stale archive provenance warning
@@ -586,6 +736,12 @@ class EngineeringMemoryGraph:
           "- STALE archives detected: "
           + "; ".join(f"{d.path} ({d.stale_reason})" for d in stale)
       )
+    if self.cascade_events:
+      last_c = self.cascade_events[-1]
+      chain_s = " -> ".join(f"G{g}:{st}" for g, st, _ in last_c["chain"][:4])
+      lines.append(
+          f"- ETAS Override Cascade (`{last_c['trigger']}`): verify downstream {chain_s}"
+      )
     if self.mcp_actions:
       unv = [a.tool for a in self.mcp_actions if not a.verified_readback]
       lines.append(
@@ -602,7 +758,8 @@ class EngineeringMemoryGraph:
     return (
         f"mg_trace: docs={read_cnt}/{len(active_docs)}active({len(self.superseded_docs())}sup) | "
         f"facts={active_facts}({sup_facts}sup) | constraints={len(self.constraints)} | "
-        f"delivs={len(self.deliverables)}({stale_cnt}stale) | edges={len(self.edges)} | "
+        f"delivs={len(self.deliverables)}({stale_cnt}stale) | cascades={len(self.cascade_events)} | "
+        f"foreshocks={self.foreshock_interventions} | edges={len(self.edges)} | "
         f"cards={self.cards_injected} | compactions={self.compactions_anchored}"
     )
 

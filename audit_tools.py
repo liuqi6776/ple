@@ -288,7 +288,7 @@ MEP_CLASSES = {
 
 
 def _check_ifc_geometry(ifc_path):
-    # Universal 3D AABB geometry, Z-elevation band, and solid clash probe.
+    # Universal 3D surface-sampled cKDTree + AABB geometry, MEP topology, and solid clash probe.
     try:
         import ifcopenshell
         import ifcopenshell.geom
@@ -299,9 +299,34 @@ def _check_ifc_geometry(ifc_path):
     except Exception as exc:
         return "", [f"IFCOPENSHELL PARSE ERROR in {ifc_path}: {exc}"]
 
+    try:
+        import numpy as np
+        has_np_3d = True
+    except ImportError:
+        has_np_3d = False
+
+    def _sample_ifc_pts(verts, faces, max_pts=200):
+        if not has_np_3d:
+            return None
+        v = np.asarray(verts, dtype=np.float64).reshape(-1, 3)
+        if len(v) == 0:
+            return None
+        if not faces or len(faces) < 3:
+            return v[np.linspace(0, len(v) - 1, min(len(v), max_pts), dtype=int)]
+        f = np.asarray(faces, dtype=np.int32).reshape(-1, 3)
+        v0, v1, v2 = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+        bary = [(v0 + v1 + v2) / 3.0]
+        for wu, wv in ((0.2, 0.2), (0.6, 0.2), (0.2, 0.6), (0.5, 0.0), (0.0, 0.5), (0.5, 0.5)):
+            bary.append(wu * v0 + wv * v1 + (1.0 - wu - wv) * v2)
+        pts = np.vstack([v] + bary)
+        if len(pts) > max_pts:
+            pts = pts[np.linspace(0, len(pts) - 1, max_pts, dtype=int)]
+        return pts
+
     settings = ifcopenshell.geom.settings()
     settings.set(settings.USE_WORLD_COORDS, True)
     boxes = []  # (ifc_class, name, system_group, (xmin,ymin,zmin,xmax,ymax,zmax))
+    s_pts = []
     z_bands = {}
     counts = {}
 
@@ -317,6 +342,7 @@ def _check_ifc_geometry(ifc_path):
         try:
             shape = ifcopenshell.geom.create_shape(settings, elem)
             verts = shape.geometry.verts
+            faces = getattr(shape.geometry, "faces", None)
             if not verts or len(verts) < 9:
                 continue
             xs = verts[0::3]
@@ -328,6 +354,7 @@ def _check_ifc_geometry(ifc_path):
             nm = str(getattr(elem, "Name", None) or getattr(elem, "Tag", None) or elem.GlobalId)[:48]
             grp = "struct" if cls in STRUCT_CLASSES else ("mep" if cls in MEP_CLASSES else cls)
             boxes.append((cls, nm, grp, bb))
+            s_pts.append(_sample_ifc_pts(verts, faces))
             zb = z_bands.get(cls)
             if zb is None:
                 z_bands[cls] = [bb[2], bb[5]]
@@ -337,9 +364,12 @@ def _check_ifc_geometry(ifc_path):
         except Exception:
             continue
 
-    # Detect solid-to-solid overlaps (penetration > 5mm = 0.005m in all 3 axes)
-    # across MEP x obstacles, cross-class MEP x MEP, AND same-class MEP elbows/tees
-    # (which must be flush butt-jointed with 0 mm overlap & 0 mm gap).
+    def _surf_dist(i, j):
+        if not has_np_3d or s_pts[i] is None or s_pts[j] is None:
+            return 0.0
+        pa, pb = s_pts[i], s_pts[j]
+        return float(np.sqrt(np.min(np.sum((pa[:, None, :] - pb[None, :, :]) ** 2, axis=-1))))
+
     tol = 0.005
     clashes = []
     n = len(boxes)
@@ -358,6 +388,8 @@ def _check_ifc_geometry(ifc_path):
             oz = min(b1[5], b2[5]) - max(b1[2], b2[2])
             if oz <= tol:
                 continue
+            if _surf_dist(i, j) > 0.14:
+                continue
             clashes.append(
                 f"{c1}({n1}) x {c2}({n2}) overlap=({ox:.3f},{oy:.3f},{oz:.3f})m z=[{max(b1[2],b2[2]):.3f},{min(b1[5],b2[5]):.3f}]"
             )
@@ -365,6 +397,38 @@ def _check_ifc_geometry(ifc_path):
                 break
         if len(clashes) >= 25:
             break
+
+    topo_note = ""
+    mep_idx = [idx for idx, (_, _, g, _) in enumerate(boxes) if g == "mep"]
+    if has_np_3d and len(mep_idx) >= 2:
+        nm_m = len(mep_idx)
+        adj_l = [[] for _ in range(nm_m)]
+        for ai in range(nm_m):
+            gi = mep_idx[ai]
+            bi = boxes[gi][3]
+            for bi_k in range(ai + 1, nm_m):
+                gj = mep_idx[bi_k]
+                bj = boxes[gj][3]
+                if (bi[0] - bj[3]) > 0.06 or (bj[0] - bi[3]) > 0.06 or (bi[1] - bj[4]) > 0.06 or (bj[1] - bi[4]) > 0.06 or (bi[2] - bj[5]) > 0.06 or (bj[2] - bi[5]) > 0.06:
+                    continue
+                if _surf_dist(gi, gj) <= 0.045:
+                    adj_l[ai].append(bi_k)
+                    adj_l[bi_k].append(ai)
+        seen_k = [False] * nm_m
+        n_comp = 0
+        for st_k in range(nm_m):
+            if seen_k[st_k]:
+                continue
+            n_comp += 1
+            qk = [st_k]
+            seen_k[st_k] = True
+            while qk:
+                ck = qk.pop()
+                for nbk in adj_l[ck]:
+                    if not seen_k[nbk]:
+                        seen_k[nbk] = True
+                        qk.append(nbk)
+        topo_note = f", mep_nets={n_comp}, deg0={sum(1 for nb in adj_l if not nb)}"
 
     z_summary = ", ".join(
         f"{k}({counts.get(k,0)}):Z[{v[0]:.2f}..{v[1]:.2f}]"
@@ -385,7 +449,7 @@ def _check_ifc_geometry(ifc_path):
             errs.append(
                 f"SUSPICIOUS 3D IFC WORLD SCALE in {ifc_path} (overall span {max_span:.4f} m — verify IFC length units mm vs m!)"
             )
-    note = f"schema={model.schema}, geom_checked={len(boxes)}, clashes={len(clashes)}{span_note}" + (f" | {z_summary}" if z_summary else "")
+    note = f"schema={model.schema}, geom_checked={len(boxes)}, clashes={len(clashes)}{topo_note}{span_note}" + (f" | {z_summary}" if z_summary else "")
     if len(boxes) == 0 and sum(counts.values()) > 0:
         errs.append(f"IFC GEOMETRY EXTRACTION EMPTY in {ifc_path} (0 valid 3D shapes from {sum(counts.values())} products)")
     if clashes:

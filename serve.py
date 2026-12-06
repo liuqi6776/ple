@@ -1258,6 +1258,9 @@ class RoleRunner:
               current_pg_node=(self.pg.state.current_node if self.pg is not None else ""),
               stage_turns=stage_turns,
           )
+          fshock_note = self.mg.observe_foreshock_step(graph_batch)
+          if fshock_note:
+            mg_guidance = f"{mg_guidance}{fshock_note}" if mg_guidance else fshock_note
           if mg_guidance:
             await self.session.log(f"mg: {mg_guidance.strip().splitlines()[0]}")
 
@@ -3061,7 +3064,11 @@ class PLEApexHarness:
               max_surprisal_bits=(og.max_surprisal_bits if og is not None else 0.0),
               time_left_ratio=t_ratio,
           )
-          rl_ver_dec = rl_ctrl.select_action(phi_ver, allow_referee=False)
+          rl_ver_dec = rl_ctrl.select_action(
+              phi_ver,
+              allow_referee=False,
+              raw_surprisal_bits=(og.max_surprisal_bits if og is not None else 0.0),
+          )
           ver_budget = rl_policy.compute_rrsi_annealed_budget(
               rl_ver_dec,
               round_idx=round_idx,
@@ -3199,7 +3206,11 @@ class PLEApexHarness:
               and og.last_round_splits
               and og.referee_calls_used < og.max_referee_calls
           )
-          rl_fix_dec = rl_ctrl.select_action(phi_fix, allow_referee=can_ref)
+          rl_fix_dec = rl_ctrl.select_action(
+              phi_fix,
+              allow_referee=can_ref,
+              raw_surprisal_bits=(og.max_surprisal_bits if og is not None else 0.0),
+          )
           fix_budget = rl_policy.compute_rrsi_annealed_budget(
               rl_fix_dec,
               round_idx=round_idx,

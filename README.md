@@ -1,8 +1,8 @@
-# PLE-Apex (`v4.0`)
+# PLE-Apex (`v4.1`)
 
 **PLE-Apex** is an open-source, domain-agnostic autonomous agent harness built for the **Google — Agent Harness on Physical-Engineering's Last Exam (PLE)** competition.
 
-It combines Phase 0 deterministic workspace/template/MCP reconnaissance (`350`-file active corpus cap covering `.dwg`, `.FCStd`, `.html`, `.cc`, `.ifc`, `.dxf`, `.xlsx`, `.pdf`), parallel read-only specialist sub-agents (`delegate_subagents`), multimodal CAD/PDF/Office/3D-IFC/FreeCAD & MCP-image engineering tooling with offline `RapidOCR`, model-aware 1500s/1800s silent-thinking stream resilience & cache-preserving context management (`EngineeringMemoryGraph`), `finish=length` anti-overthinking micro-step recovery, zero-malformed-frame protocol & double-root path guards, multi-app enterprise MCP coverage verification, a **Beyond-Graph Ontology & Population-Rarity Cybernetic Verification Pipeline** (`ontology_graph.py`: 14 physical priors + **Cellular Sheaf Cross-File Coboundary** + **Dimensional/Algebraic Conservation Laws** + **Polytope Dual Slack-Spectrum** + deterministic audit gates + sandboxed Red-Team Verifier + dynamic `Referee Specialist` arbitration), and an **Offline Pessimistic Contextual RL + `RRSI` Temporal Annealing & $L_1$ Pruner Controller** (`rl_policy.py`, fitted on `N = 223` real PLE trajectories).
+It combines Phase 0 deterministic workspace/template/MCP reconnaissance (`350`-file active corpus cap covering `.dwg`, `.FCStd`, `.html`, `.cc`, `.ifc`, `.dxf`, `.xlsx`, `.pdf`), parallel read-only specialist sub-agents (`delegate_subagents`), **3D MOF-inspired `cKDTree` surface-mesh clash filtering, MEP `connected_components`/coordination-degree auditing, `scipy.ndimage` 3D percolation `PLD/LCD` corridor solvers, and 2D CAD `DXF` schematic graph reconstruction** with offline `RapidOCR`, model-aware 1500s/1800s silent-thinking stream resilience, **Seismic ETAS multi-generation cascade & `NESTORE` foreshock escalation guards** (`EngineeringMemoryGraph`), a **Beyond-Graph Ontology & Population-Rarity Cybernetic Verification Pipeline** (`ontology_graph.py`: 14 physical priors + **Cellular Sheaf Cross-File Coboundary** + **Dimensional/Algebraic Conservation Laws** + **Polytope Dual Slack-Spectrum** + sandboxed Red-Team Verifier + `Referee Specialist`), and an **Offline Pessimistic Contextual RL + `C3a` OOD Fallback Gate + `RRSI` Temporal Annealing & $L_1$ Pruner Controller** (`rl_policy.py`, fitted on `N = 226` real PLE trajectories).
 
 ---
 
@@ -14,10 +14,10 @@ It combines Phase 0 deterministic workspace/template/MCP reconnaissance (`350`-f
 | `serve.py` | WebSocket agent server, Worker/Sub-Agent/Verifier/Referee orchestration, compaction & resilience |
 | `recon.py` | Phase 0 deterministic filesystem, `templates/` & `task.md` schema, scanned-PDF, toolchain & MCP reconnaissance |
 | `pareto_ctrl.py` | Fixed-price USD telemetry, peak/adaptive `reasoning_effort` routing, and prompt-cache management |
-| `memory_graph.py` | Silent `EngineeringMemoryGraph` tracking active/superseded docs, temporal facts & stale archives across compactions |
-| `ontology_graph.py` | Beyond-Graph Ontology: 14 physical priors, Cellular Sheaf coboundary, Algebraic conservation laws, Polytope slack-spectrum, `N=214+` Bayesian rarity & `Referee` controller |
-| `rl_policy.py` | Task-deconfounded Offline Pessimistic Contextual RL (`A_LCB`) + `RRSI` Temporal Annealing & $L_1$ Pruner Rollback + Online Sherman-Morrison Bandit |
-| `vision_tools.py` | Multimodal PDF/image rendering, offline `RapidOCR`, PDF vector extraction, Office/DXF/Email & 3D IFC4 clash auditing |
+| `memory_graph.py` | Silent `EngineeringMemoryGraph` with ETAS multi-generation override cascade & `NESTORE` foreshock escalation guard |
+| `ontology_graph.py` | Beyond-Graph Ontology: 14 physical priors, modality-grouped Cellular Sheaf coboundary, Algebraic conservation laws, Polytope slack-spectrum & `Referee` |
+| `rl_policy.py` | Offline Pessimistic Contextual RL (`A_LCB`) + `C3a` OOD Fallback Gate + `RRSI` Temporal Annealing & $L_1$ Pruner + Sherman-Morrison Bandit |
+| `vision_tools.py` | Multimodal PDF/PNG, `RapidOCR`, 2D `DXF` schematic graph, and 3D MOF-style `cKDTree` mesh-clash, MEP topology & `PLD/LCD` percolation |
 | `audit_tools.py` | Deterministic pre-verification audit gate: target-path, stale-ZIP, template schema, table purity, XLSX formula & register checks |
 | `prompts.py` | Domain-agnostic engineering, 4-point governance/citation gate, benchmark calibration & sandboxed verifier/referee protocols |
 | `procedural_graph.py` | Optional stage-transition telemetry (`ENABLE_PROCEDURAL_GRAPH=0` by default) |
