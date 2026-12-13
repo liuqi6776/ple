@@ -4,8 +4,8 @@
 
 """Deterministic pre-completion deliverable & G=1 structural integrity auditor.
 
-Runs inside the task container (read-only, zero LLM tokens, zero files created
-in `/app` or `/filesystem`) to catch common zero-score failure modes before
+Runs inside the task container. A declared IFC generator gets a temporary
+working directory and a fresh output path. The checks run before
 invoking the Independent Adversarial Verifier:
   - Missing or 0-byte deliverables
   - Corrupt ZIP archives or unexpected internal paths
@@ -22,6 +22,12 @@ from __future__ import annotations
 import base64
 import json
 import re
+import uuid
+import posixpath
+import zlib
+
+from ifc_spatial import SPATIAL_CHECKS
+from schedule_checks import SCHEDULE_CHECKS
 from typing import Any
 
 import taskbridge
@@ -34,8 +40,8 @@ _WRITE_PATH_RE = re.compile(
 _INPUT_PATH_HINTS = ("/project/", "/library/", "/standards/", "/templates/", "template", "/archive/", "/superseded/")
 
 
-def extract_expected_deliverables(instruction: str) -> list[str]:
-  """Extracts explicit absolute deliverable file paths requested in a task prompt."""
+def extract_expected_deliverables(instruction: str, workdir: str = '') -> list[str]:
+  """Resolve explicit outputs, including a named script relative to the task root."""
   if not instruction:
     return []
   found: list[str] = []
@@ -48,10 +54,79 @@ def extract_expected_deliverables(instruction: str) -> list[str]:
     if path not in seen:
       seen.add(path)
       found.append(path)
+  if isinstance(workdir, str) and workdir.startswith("/") and workdir != "/":
+    # Anchor at the instruction, never at a filename in a source or optional example.
+    relative = re.compile(
+        r"\b(?:script|generator|program|submit|deliver|write|provide|save|return)"
+        r"(?:\s+(?:as|at|in|to|named|called|the|file|one|your|a|python|script)){0,6}"
+        r"\s+[\x60'\x22]?(?:\./)?((?:output|out|deliverables)/[\w./-]+\.py)\b", re.I)
+    for m in relative.finditer(instruction):
+      before = instruction[max(0,m.start()-80):m.start()].split("\n")[-1].split(". ")[-1]
+      if re.search(r"\b(?:optional(?:ly)?|may|example|default|do not|don't|never|instead of|e\.g)\b", before, re.I):
+        continue
+      if ".." in m[1].split("/"):
+        continue
+      path = posixpath.normpath(posixpath.join(workdir, m[1]))
+      if path not in seen:
+        seen.add(path)
+        found.append(path)
   return found[:10]
 
+
+def _ifc_contract(instruction, expected_paths):
+  """Only run the named deliverable when the brief specifies an IFC output argument."""
+  scripts = [p for p in expected_paths if p.lower().endswith(".py")]
+  if len(scripts) != 1:
+    return {}
+  text = " ".join(instruction.replace(chr(96), "").split())
+  target = re.search(
+      r"\b(?:writ(?:e|es|ing)|export(?:s|ing)?|sav(?:e|es|ing)|produc(?:e|es|ing))\b"
+      r"[^.;]{0,60}?\bIFC(?:[24][a-z0-9_]*)?\b[^.;]{0,60}?"
+      r"(?:\bto|\bat|\bvia|\busing)\s+(?:(?:the|path|specified|by|in|its|argument|given|as)\s+)*"
+      r"(sys\.argv\[\s*1\s*\]|--output\b|-o\b|first (?:positional |command.line )?argument\b)",
+      text, re.I)
+  if not target:
+    return {}
+  flag = target[1] if target[1] in ("--output", "-o") else ""
+  limits = {float(x) for x in re.findall(
+      r"\b(?:overlap(?:s|ping)?|penetration|clash(?:es)?)[^.;]{0,52}?"
+      r"(?:>|more than|greater than|exceeding)\s*(\d{1,4}(?:\.\d+)?)\s*mm\b", text, re.I)}
+  return {"script": scripts[0], "flag": flag,
+          "tolerance_mm": next(iter(limits)) if len(limits) == 1 else 2.0}
+
+
+
+def _delivery_issue(instruction, expected_paths, confirmed_writes, answer):
+  """Assess an empty workspace delta without treating reads as side effects."""
+  # A requested file still matters in a mixed file + app + answer task.
+  requested = re.sub(
+      r"\b(?:do not|don't|never|no need to)\s+(?:create|write|send|save|modify|attach)\b[^.\n]*",
+      "", instruction, flags=re.I,
+  )
+  file_required = expected_paths or re.search(
+      r"\b(?:create|write|deliver|save|provide|submit|export|attach|modify|update|return)"
+      r"\b[^.\n]{0,100}(?:\b(?:files?|workbook|spreadsheet|pdf|zip|docx|xlsx|csv|dxf|ifc)\b"
+      r"|/(?:app|filesystem)/|\.(?:docx|pdf|zip|xlsx|json|csv|ifc|dxf|md)\b)", requested, re.I,
+  )
+  if file_required:
+    return "NO DELIVERABLE FILES CREATED/MODIFIED. Verify the required files at the requested paths."
+  if confirmed_writes:
+    return ""
+  text_requested = re.search(
+      r"\b(?:final (?:answer|response|message|reply)|(?:answer|reply|respond) (?:only|in|with|directly)"
+      r"|(?:no|without) (?:output |additional )?files?\b|text[- ]only)\b", instruction, re.I,
+  )
+  app_required = re.search(
+      r"\b(?:send|post|schedule|publish|upload|file a|create (?:a |an )?(?:draft|ticket|event|record))\b",
+      requested, re.I,
+  )
+  if text_requested and not app_required and isinstance(answer, str) and answer.strip():
+    return ""
+  return "NO DELIVERABLE FILES CREATED/MODIFIED AND NO CONFIRMED MCP WRITES. Verify the requested delivery."
+
+
 AUDIT_SCRIPT = r"""
-import csv, glob, io, json, math, os, py_compile, re, shutil, sys, tempfile, xml.etree.ElementTree as ET, zipfile
+import csv, glob, io, json, math, os, re, shutil, subprocess, sys, tempfile, xml.etree.ElementTree as ET, zipfile
 
 cfg = json.loads(sys.argv[1])
 fallback_ts = int(cfg.get("baseline_ts") or 0)
@@ -98,7 +173,7 @@ for real, cand in sorted(raw_roots, key=lambda x: len(x[0])):
         continue
     roots.append((real, cand))
 
-SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".cache", "site-packages"}
+SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".cache", "site-packages", ".apps_data", ".helpers_cache"}
 EXCEL_ERRORS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"}
 FATAL_PLACEHOLDERS = {"tbd", "tba", "to be determined", "to be advised", "nan", "inf", "-inf", "+inf", "xxx", "<fill in>", "<placeholder>"}
 has_libreoffice = bool(shutil.which("libreoffice") or shutil.which("soffice"))
@@ -272,192 +347,59 @@ def _audit_tabular_physics_and_placeholders(raw_headers, data_rows, label, check
 
     return t_errs
 
-STRUCT_CLASSES = {
-    "IfcColumn", "IfcBeam", "IfcWall", "IfcWallStandardCase", "IfcSlab",
-    "IfcFooting", "IfcRoof", "IfcMember", "IfcPlate", "IfcStair",
-    "IfcCovering", "IfcDoor", "IfcWindow", "IfcFurniture",
-    "IfcUnitaryEquipment", "IfcElectricDistributionBoard",
-    "IfcFireSuppressionTerminal", "IfcBuildingElementProxy",
-}
-MEP_CLASSES = {
-    "IfcPipeSegment", "IfcDuctSegment", "IfcCableCarrierSegment",
-    "IfcCableSegment", "IfcDistributionFlowElement", "IfcFlowSegment",
-    "IfcFlowTerminal", "IfcFlowController", "IfcEnergyConversionDevice",
-    "IfcFlowMovingDevice", "IfcFlowStorageDevice", "IfcDistributionElement",
-}
+
+""" + SPATIAL_CHECKS + SCHEDULE_CHECKS + r"""
+
+def _inspect_model(path, label, tolerance=2.0):
+    size = os.path.getsize(path)
+    with open(path, "rb") as fh:
+        head = fh.read(256)
+        fh.seek(max(0, size - 256))
+        tail = fh.read(256)
+    if b"ISO-10303-21;" not in head or b"END-ISO-10303-21;" not in tail:
+        return "invalid IFC envelope", [f"TRUNCATED/INVALID IFC HEADER OR FOOTER in {label}"]
+    note, errors = _check_ifc_geometry(path, tolerance)
+    if note.startswith("INCOMPLETE:"):
+        incomplete.append(f"{label}: {note[:450]}")
+    return note, [msg.replace(str(path), label) for msg in errors]
 
 
-def _check_ifc_geometry(ifc_path):
-    # Universal 3D surface-sampled cKDTree + AABB geometry, MEP topology, and solid clash probe.
-    try:
-        import ifcopenshell
-        import ifcopenshell.geom
-    except ImportError:
-        return "ifcopenshell.geom unavailable", []
-    try:
-        model = ifcopenshell.open(ifc_path)
-    except Exception as exc:
-        return "", [f"IFCOPENSHELL PARSE ERROR in {ifc_path}: {exc}"]
-
-    try:
-        import numpy as np
-        has_np_3d = True
-    except ImportError:
-        has_np_3d = False
-
-    def _sample_ifc_pts(verts, faces, max_pts=200):
-        if not has_np_3d:
-            return None
-        v = np.asarray(verts, dtype=np.float64).reshape(-1, 3)
-        if len(v) == 0:
-            return None
-        if not faces or len(faces) < 3:
-            return v[np.linspace(0, len(v) - 1, min(len(v), max_pts), dtype=int)]
-        f = np.asarray(faces, dtype=np.int32).reshape(-1, 3)
-        v0, v1, v2 = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
-        bary = [(v0 + v1 + v2) / 3.0]
-        for wu, wv in ((0.2, 0.2), (0.6, 0.2), (0.2, 0.6), (0.5, 0.0), (0.0, 0.5), (0.5, 0.5)):
-            bary.append(wu * v0 + wv * v1 + (1.0 - wu - wv) * v2)
-        pts = np.vstack([v] + bary)
-        if len(pts) > max_pts:
-            pts = pts[np.linspace(0, len(pts) - 1, max_pts, dtype=int)]
-        return pts
-
-    settings = ifcopenshell.geom.settings()
-    settings.set(settings.USE_WORLD_COORDS, True)
-    boxes = []  # (ifc_class, name, system_group, (xmin,ymin,zmin,xmax,ymax,zmax))
-    s_pts = []
-    z_bands = {}
-    counts = {}
-
-    for elem in model.by_type("IfcProduct"):
-        cls = elem.is_a()
-        if cls in ("IfcSite", "IfcBuilding", "IfcBuildingStorey", "IfcSpace", "IfcOpeningElement", "IfcGrid"):
-            continue
-        if not getattr(elem, "Representation", None):
-            continue
-        counts[cls] = counts.get(cls, 0) + 1
-        if len(boxes) >= 600:
-            continue
-        try:
-            shape = ifcopenshell.geom.create_shape(settings, elem)
-            verts = shape.geometry.verts
-            faces = getattr(shape.geometry, "faces", None)
-            if not verts or len(verts) < 9:
-                continue
-            xs = verts[0::3]
-            ys = verts[1::3]
-            zs = verts[2::3]
-            bb = (min(xs), min(ys), min(zs), max(xs), max(ys), max(zs))
-            if (bb[3] - bb[0]) <= 0 and (bb[4] - bb[1]) <= 0 and (bb[5] - bb[2]) <= 0:
-                continue
-            nm = str(getattr(elem, "Name", None) or getattr(elem, "Tag", None) or elem.GlobalId)[:48]
-            grp = "struct" if cls in STRUCT_CLASSES else ("mep" if cls in MEP_CLASSES else cls)
-            boxes.append((cls, nm, grp, bb))
-            s_pts.append(_sample_ifc_pts(verts, faces))
-            zb = z_bands.get(cls)
-            if zb is None:
-                z_bands[cls] = [bb[2], bb[5]]
-            else:
-                zb[0] = min(zb[0], bb[2])
-                zb[1] = max(zb[1], bb[5])
-        except Exception:
-            continue
-
-    def _surf_dist(i, j):
-        if not has_np_3d or s_pts[i] is None or s_pts[j] is None:
-            return 0.0
-        pa, pb = s_pts[i], s_pts[j]
-        return float(np.sqrt(np.min(np.sum((pa[:, None, :] - pb[None, :, :]) ** 2, axis=-1))))
-
-    tol = 0.005
-    clashes = []
-    n = len(boxes)
-    for i in range(n):
-        c1, n1, g1, b1 = boxes[i]
-        for j in range(i + 1, n):
-            c2, n2, g2, b2 = boxes[j]
-            if not ((g1 == "mep" and g2 == "struct") or (g2 == "mep" and g1 == "struct") or (g1 == "mep" and g2 == "mep")):
-                continue
-            ox = min(b1[3], b2[3]) - max(b1[0], b2[0])
-            if ox <= tol:
-                continue
-            oy = min(b1[4], b2[4]) - max(b1[1], b2[1])
-            if oy <= tol:
-                continue
-            oz = min(b1[5], b2[5]) - max(b1[2], b2[2])
-            if oz <= tol:
-                continue
-            if _surf_dist(i, j) > 0.14:
-                continue
-            clashes.append(
-                f"{c1}({n1}) x {c2}({n2}) overlap=({ox:.3f},{oy:.3f},{oz:.3f})m z=[{max(b1[2],b2[2]):.3f},{min(b1[5],b2[5]):.3f}]"
-            )
-            if len(clashes) >= 25:
-                break
-        if len(clashes) >= 25:
-            break
-
-    topo_note = ""
-    mep_idx = [idx for idx, (_, _, g, _) in enumerate(boxes) if g == "mep"]
-    if has_np_3d and len(mep_idx) >= 2:
-        nm_m = len(mep_idx)
-        adj_l = [[] for _ in range(nm_m)]
-        for ai in range(nm_m):
-            gi = mep_idx[ai]
-            bi = boxes[gi][3]
-            for bi_k in range(ai + 1, nm_m):
-                gj = mep_idx[bi_k]
-                bj = boxes[gj][3]
-                if (bi[0] - bj[3]) > 0.06 or (bj[0] - bi[3]) > 0.06 or (bi[1] - bj[4]) > 0.06 or (bj[1] - bi[4]) > 0.06 or (bi[2] - bj[5]) > 0.06 or (bj[2] - bi[5]) > 0.06:
-                    continue
-                if _surf_dist(gi, gj) <= 0.045:
-                    adj_l[ai].append(bi_k)
-                    adj_l[bi_k].append(ai)
-        seen_k = [False] * nm_m
-        n_comp = 0
-        for st_k in range(nm_m):
-            if seen_k[st_k]:
-                continue
-            n_comp += 1
-            qk = [st_k]
-            seen_k[st_k] = True
-            while qk:
-                ck = qk.pop()
-                for nbk in adj_l[ck]:
-                    if not seen_k[nbk]:
-                        seen_k[nbk] = True
-                        qk.append(nbk)
-        topo_note = f", mep_nets={n_comp}, deg0={sum(1 for nb in adj_l if not nb)}"
-
-    z_summary = ", ".join(
-        f"{k}({counts.get(k,0)}):Z[{v[0]:.2f}..{v[1]:.2f}]"
-        for k, v in sorted(z_bands.items())[:10]
-    )
-    span_note = ""
-    errs = []
-    if boxes:
-        g_xmin = min(b[3][0] for b in boxes)
-        g_ymin = min(b[3][1] for b in boxes)
-        g_zmin = min(b[3][2] for b in boxes)
-        g_xmax = max(b[3][3] for b in boxes)
-        g_ymax = max(b[3][4] for b in boxes)
-        g_zmax = max(b[3][5] for b in boxes)
-        max_span = max(g_xmax - g_xmin, g_ymax - g_ymin, g_zmax - g_zmin)
-        span_note = f", span=({g_xmax-g_xmin:.2f}x{g_ymax-g_ymin:.2f}x{g_zmax-g_zmin:.2f})m"
-        if max_span < 0.5 or max_span > 50000.0:
-            errs.append(
-                f"SUSPICIOUS 3D IFC WORLD SCALE in {ifc_path} (overall span {max_span:.4f} m — verify IFC length units mm vs m!)"
-            )
-    note = f"schema={model.schema}, geom_checked={len(boxes)}, clashes={len(clashes)}{topo_note}{span_note}" + (f" | {z_summary}" if z_summary else "")
-    if len(boxes) == 0 and sum(counts.values()) > 0:
-        errs.append(f"IFC GEOMETRY EXTRACTION EMPTY in {ifc_path} (0 valid 3D shapes from {sum(counts.values())} products)")
-    if clashes:
-        errs.append(
-            f"3D IFC HARD CLASHES DETECTED in {ifc_path} ({len(clashes)}+ colliding pairs — for same-service elbows/tees, butt-joint branches flush at the trunk's outer face with 0 mm overlap and 0 mm gap!): "
-            + "; ".join(clashes[:8])
-        )
-    return note, errs
+def _exercise_ifc_generator(path, source, spec):
+    # Only a changed, explicitly requested program under the task root is eligible.
+    # No discovery via --help: a positional writer could create a file named --help.
+    if os.path.islink(path) or not os.path.isfile(path):
+        return "", [f"Expected a regular generator script: {path}"]
+    with tempfile.TemporaryDirectory(prefix="ple_ifc_check_") as scratch:
+        script = os.path.join(scratch, os.path.basename(path))
+        target = os.path.join(scratch, "proof.ifc")
+        with open(script, "xb") as fh:
+            fh.write(source)
+        command = [sys.executable, "-I", "-B", script]
+        if spec.get("flag") in ("--output", "-o"):
+            command.append(spec["flag"])
+        command.append(target)
+        # Restrict relative outputs to scratch and do not pass the host's environment.
+        # The task sandbox is the execution boundary, not Python isolated mode.
+        env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "LANG", "LD_LIBRARY_PATH") if k in os.environ}
+        env.update(HOME=scratch, TMPDIR=scratch, TMP=scratch, TEMP=scratch, OPENBLAS_NUM_THREADS="1")
+        with tempfile.TemporaryFile() as log:
+            try:
+                run = subprocess.run(command, cwd=scratch, env=env, stdin=subprocess.DEVNULL,
+                                     stdout=log, stderr=subprocess.STDOUT, timeout=35)
+            except subprocess.TimeoutExpired:
+                incomplete.append(f"{path}: generator exceeded the 35s audit budget; check runtime independently")
+                return "IFC runtime unverified", []
+            if run.returncode:
+                log.seek(max(0, log.tell()-600))
+                tail = log.read(600).decode("utf-8", "replace").strip()
+                if "ModuleNotFoundError:" in tail and "ifcopenshell" in tail.split("ModuleNotFoundError:")[-1]:
+                    incomplete.append(f"{path}: IFC dependency unavailable in audit interpreter")
+                    return "IFC execution unverified", []
+                return "", [f"IFC GENERATOR SCRIPT FAILED ({path}): rc={run.returncode} {tail}"]
+        if os.path.islink(target) or not os.path.isfile(target) or not os.path.getsize(target):
+            return "", [f"IFC GENERATOR DID NOT WRITE A NONEMPTY FILE at the supplied output argument: {path}"]
+        note, errs = _inspect_model(target, path, spec.get("tolerance_mm", 2.0))
+        return "fresh CLI output | " + note, errs
 
 
 def _audit_xlsx(source, label):
@@ -857,6 +799,15 @@ for _, root in roots:
 
 issues = []
 details = []
+incomplete = []
+ifc_spec = cfg.get("ifc_contract") or {}
+script_target = ifc_spec.get("script")
+def _matches_script(path):
+    return (script_target and script_target in expected_paths
+            and os.path.realpath(path) == os.path.realpath(script_target))
+
+if script_target and os.path.isfile(script_target) and not any(_matches_script(v["path"]) for v in changed):
+    issues.append(f"REQUIRED GENERATOR UNCHANGED: {script_target}. Check for an unmodified starter script.")
 
 for ep in expected_paths:
     if not os.path.isfile(ep):
@@ -874,7 +825,7 @@ for item in changed:
                 f"DOUBLE-ROOT PATH TRAP DETECTED: `{item['path']}` was written under a duplicated workdir prefix — write/move it to `{fixed_p}` so the grader finds it!"
             )
 
-for item in changed[:80]:
+for item in changed:
     p = item["path"]
     sz = item["size"]
     ext = os.path.splitext(p)[1].lower()
@@ -893,7 +844,10 @@ for item in changed[:80]:
                 elif not names:
                     issues.append(f"EMPTY ZIP: {p}")
                 else:
-                    member_notes = []
+                    sched_errors, member_notes = _audit_schedules(zf)
+                    issues.extend(f"{p}: {e}" for e in sched_errors)
+                    if any("reconciliation incomplete" in n for n in member_notes):
+                        details.append(f"Advisory for {p}: {member_notes[0]}")
                     for info in infos:
                         if info.is_dir():
                             continue
@@ -971,7 +925,7 @@ for item in changed[:80]:
                                 tifc = os.path.join(tdir, os.path.basename(info.filename))
                                 with open(tifc, "wb") as fh:
                                     fh.write(raw_b)
-                                inote, ierrs = _check_ifc_geometry(tifc)
+                                inote, ierrs = _inspect_model(tifc, mlabel)
                                 issues.extend(ierrs)
                                 member_notes.append(f"{info.filename}({inote})")
                             finally:
@@ -983,56 +937,26 @@ for item in changed[:80]:
 
     elif ext == ".py":
         try:
-            py_compile.compile(p, doraise=True)
-            extra_py = ""
-            try:
-                src_txt = open(p, "r", encoding="utf-8", errors="replace").read(200_000)
-                if "ifcopenshell" in src_txt:
-                    extra_py = " (references ifcopenshell)"
-                    # Check if a generated .ifc exists nearby or test safe CLI --output into /tmp
-                    import glob, subprocess, tempfile
-                    cand_ifcs = sorted(
-                        glob.glob(os.path.join(os.path.dirname(p), "*.ifc"))
-                        + glob.glob("/tmp/ple_work/*.ifc"),
-                        key=lambda fp: os.path.getmtime(fp),
-                        reverse=True,
-                    )
-                    tmp_ifc = None
-                    if not cand_ifcs:
-                        try:
-                            hlp = subprocess.run(
-                                [sys.executable, p, "--help"],
-                                capture_output=True, text=True, timeout=8,
-                            )
-                            htxt = (hlp.stdout or "") + (hlp.stderr or "")
-                            if "--output" in htxt or "-o " in htxt:
-                                tdir = tempfile.mkdtemp(prefix="ple_audit_ifc_")
-                                tmp_ifc = os.path.join(tdir, "audit_check.ifc")
-                                flag = "--output" if "--output" in htxt else "-o"
-                                r = subprocess.run(
-                                    [sys.executable, p, flag, tmp_ifc],
-                                    capture_output=True, text=True, timeout=45,
-                                    cwd=os.path.dirname(p) or None,
-                                )
-                                if r.returncode == 0 and os.path.isfile(tmp_ifc) and os.path.getsize(tmp_ifc) > 0:
-                                    cand_ifcs = [tmp_ifc]
-                                elif r.returncode != 0:
-                                    issues.append(
-                                        f"IFC GENERATOR SCRIPT FAILED ({p}): rc={r.returncode} {(r.stderr or r.stdout)[-240:]}"
-                                    )
-                        except Exception:
-                            pass
-                    if cand_ifcs:
-                        ifc_note, ifc_errs = _check_ifc_geometry(cand_ifcs[0])
-                        extra_py += f" | {ifc_note}"
-                        issues.extend(ifc_errs)
-                    if tmp_ifc and os.path.isdir(os.path.dirname(tmp_ifc)):
-                        shutil.rmtree(os.path.dirname(tmp_ifc), ignore_errors=True)
-            except Exception:
-                pass
-            details.append(f"PY `{p}` ({sz}B): syntax OK{extra_py}")
-        except Exception as exc:
+            with open(p, "rb") as fh:
+                source = fh.read()
+            compile(source, p, "exec")
+        except (SyntaxError, ValueError, OverflowError) as exc:
             issues.append(f"PYTHON SYNTAX ERROR in {p}: {exc}")
+            continue
+        except OSError as exc:
+            issues.append(f"PYTHON SOURCE READ ERROR in {p}: {exc}")
+            continue
+        extra = ""
+        if _matches_script(p):
+            try:
+                note, errors = _exercise_ifc_generator(p, source, ifc_spec)
+                issues.extend(errors)
+                extra = f" | {note}" if note else ""
+            except Exception as exc:
+                incomplete.append(f"{p}: IFC execution check unavailable: {str(exc)[:200]}")
+        elif b"ifcopenshell" in source:
+            extra = " | no declared IFC output CLI matched; manually verify a fresh build"
+        details.append(f"PY {p} ({sz}B): syntax OK{extra}")
 
     elif ext in (".xlsx", ".xlsm"):
         xnote, xerrs = _audit_xlsx(p, p)
@@ -1042,17 +966,9 @@ for item in changed[:80]:
 
     elif ext == ".ifc":
         try:
-            with open(p, "rb") as fh:
-                head = fh.read(256)
-                fh.seek(max(0, sz - 256))
-                tail = fh.read(256)
-            if b"ISO-10303-21;" not in head or b"END-ISO-10303-21;" not in tail:
-                issues.append(f"TRUNCATED/INVALID IFC HEADER OR FOOTER in {p}")
-            else:
-                ifc_note, ifc_errs = _check_ifc_geometry(p)
-                issues.extend(ifc_errs)
-                extra = f", {ifc_note}" if ifc_note else ""
-                details.append(f"IFC `{p}` ({sz}B): header/footer OK{extra}")
+            ifc_note, ifc_errs = _inspect_model(p, p)
+            issues.extend(ifc_errs)
+            details.append(f"IFC {p} ({sz}B): {ifc_note}")
         except Exception as exc:
             issues.append(f"IFC READ ERROR {p}: {exc}")
 
@@ -1137,9 +1053,6 @@ if os.path.isdir("/tmp/ple_work"):
                 continue
             bn = os.path.basename(sp)
             src_head = open(sp, "r", encoding="utf-8", errors="ignore").read(40000)
-            # Also harvest any corpus filenames referenced inside worker's Python scripts!
-            for tok in re.findall(r"[\w\-. ()]+\.(?:pdf|docx|doc|xlsx|xlsm|xls|csv|dxf|dwg|fcstd|eml|md|txt|json|yaml|yml|xml|html|htm|pptx|ifc|sec|cc|idf|inp)", src_head, re.I):
-                read_tokens.add(tok.strip().lower())
             if not READONLY_SCRIPT_PAT.search(bn) and WRITE_SCRIPT_PAT.search(src_head):
                 gen_scripts.append((sp, st.st_mtime, bn))
         except Exception:
@@ -1174,22 +1087,18 @@ if primary_delivs and gen_scripts:
                 f"STALE DELIVERABLE `{newest_deliv_path}`: generator script(s) {', '.join(stale_hits[:5])} were modified AFTER the deliverable was last written — re-run generator and repackage!"
             )
 
-# Corpus coverage audit: identify active project source files never read/referenced.
+# Count only successful opens. A filename in a script or search hit proves nothing.
 unread_corpus = []
 if active_corpus:
     for cpath in active_corpus:
-        clow = cpath.lower()
-        cbase = os.path.basename(clow)
-        if clow in read_tokens or cbase in read_tokens:
-            continue
-        # Also allow substring match for truncated/quoted basenames
-        if any(cbase in rt for rt in read_tokens if len(rt) >= 6):
+        if cpath.lower() in read_tokens:
             continue
         unread_corpus.append(cpath)
 
 print(json.dumps({
     "changed_count": len(changed),
-    "changed": changed[:80],
+    "incomplete": incomplete,
+    "changed": changed,
     "issues": issues,
     "details": details,
     "active_corpus_count": len(active_corpus),
@@ -1205,19 +1114,22 @@ async def run_deterministic_audit(
     baseline_ts: int,
     mcp_actions_taken: list[str],
     read_files: list[str] | set[str] | None = None,
+    *,
+    confirmed_mcp_writes: list[str] | tuple[str, ...] = (),
+    final_answer: str | None = None,
 ) -> tuple[bool | None, list[dict[str, Any]], str]:
-  """Audits all created/modified files in task container without modifying them.
+  """Audit changed files and test an explicitly specified IFC generator in scratch.
 
   Returns:
     `(passed, changed_files, report_markdown)`. None means no valid audit was observed.
   """
   roots = []
   for r in (session.workdir, "/app", "/filesystem"):
-    if r and r not in roots:
+    if r and r != "/" and r not in roots:
       roots.append(r)
 
   instr_txt = getattr(session, "instruction", "") or ""
-  expected_paths = extract_expected_deliverables(instr_txt)
+  expected_paths = extract_expected_deliverables(instr_txt, session.workdir)
   has_8num_rule = bool(
       re.search(r"(?:at\s+most|more\s+than)\s+(?:eight|8)\s+numbers", instr_txt, re.I)
   )
@@ -1234,6 +1146,7 @@ async def run_deterministic_audit(
       "baseline_ts": baseline_ts,
       "roots": roots,
       "expected_paths": expected_paths,
+      "ifc_contract": _ifc_contract(instr_txt, expected_paths),
       "read_files": sorted(set(read_files or []))[:400],
       "has_8num_rule": has_8num_rule,
       "no_row_cap": no_row_cap,
@@ -1245,16 +1158,16 @@ async def run_deterministic_audit(
       "sys.argv = ['audit', sys.stdin.read()]\n"
       + AUDIT_SCRIPT
   )
-  b64_script = base64.b64encode(wrapped.encode("utf-8")).decode("ascii")
+  b64_script = base64.b64encode(zlib.compress(wrapped.encode("utf-8"))).decode("ascii")
   cmd = (
-      f"python3 -c 'import base64; exec(base64.b64decode(\"{b64_script}\").decode())'"
+      f"python3 -c 'import base64,zlib; exec(zlib.decompress(base64.b64decode(\"{b64_script}\")).decode())'"
       f" <<'__PLE_AUDIT_EOF__'\n"
       f"{payload}\n__PLE_AUDIT_EOF__"
   )
   for attempt in range(2):
     try:
       res = await session.exec(cmd, timeout_sec=60)
-      if res.get("exit_code") != 0:
+      if res.get("exit_code") != 0 or res.get("truncated") or res.get("timed_out"):
         raise ValueError(f"audit exit code {res.get('exit_code')}")
       raw = res.get("output") or ""
       data = json.loads(raw[raw.index("{"):])
@@ -1265,6 +1178,8 @@ async def run_deterministic_audit(
       if any(not isinstance(f, dict) or not {"status", "path", "size"} <= f.keys()
              for f in data["changed"]):
         raise ValueError("invalid file record in audit report")
+      if data.get("changed_count", len(data["changed"])) != len(data["changed"]):
+        raise ValueError("not all deliverables were audited")
       break
     except taskbridge.Cancelled:
       raise
@@ -1279,10 +1194,13 @@ async def run_deterministic_audit(
   issues = data.get("issues") or []
   details = data.get("details") or []
 
-  if not changed and not mcp_actions_taken:
-    issues.append(
-        "NO DELIVERABLE FILES CREATED/MODIFIED AND NO MCP WRITE ACTIONS RECORDED — verify whether files were written to the exact expected deliverable path!"
+  if not changed:
+    delivery_issue = _delivery_issue(
+        instr_txt, expected_paths, confirmed_mcp_writes,
+        final_answer if final_answer is not None else getattr(session, "final_message", ""),
     )
+    if delivery_issue:
+      issues.append(delivery_issue)
 
   lines = [
       "## Deterministic Deliverable Integrity Audit",
@@ -1293,9 +1211,11 @@ async def run_deterministic_audit(
       lines.append(
           f"  - `[{item['status']}]` `{item['path']}` ({item['size']} bytes)"
       )
-  if mcp_actions_taken:
+  if mcp_actions_taken or getattr(session, "mcp_servers", []):
     lines.append(
-        f"- **MCP Tool Calls Executed**: {len(mcp_actions_taken)} ({', '.join(mcp_actions_taken[-15:])})"
+        f"- **MCP calls**: {len(mcp_actions_taken)}. Confirmed writes: {len(confirmed_mcp_writes)}."
+        " Check any required app actions separately against the requested target and state."
+        " Read back before considering a retry. Do not repeat writes just to obtain a receipt."
     )
   if details:
     lines.append("- **Format Checks**:")
@@ -1307,7 +1227,7 @@ async def run_deterministic_audit(
   if active_cnt > 0 and read_files is not None:
     covered = max(0, active_cnt - unread_cnt)
     lines.append(
-        f"- **Active Corpus Coverage**: `{covered}/{active_cnt}` active project files read/referenced"
+        f"- **Active Corpus Coverage**: `{covered}/{active_cnt}` active project files opened successfully"
     )
     if unread_list:
       lines.append(
@@ -1317,82 +1237,214 @@ async def run_deterministic_audit(
   pw_scripts = data.get("ple_work_scripts") or []
   if pw_scripts:
     lines.append(f"- **Worker Scripts (`/tmp/ple_work/`)**: {', '.join(f'`{s}`' for s in pw_scripts[:12])}")
+  incomplete = data.get("incomplete") or []
+  if incomplete:
+    lines.append("- **Partial audit**. Independently verify the following items before approval.")
+    lines.extend(f"  - {item}" for item in incomplete[:10])
+    if not issues:
+      return None, changed, "\n".join(lines)
   if issues:
     lines.append("- **FAILED INTEGRITY CHECKS (MUST FIX)**:")
     for iss in issues:
       lines.append(f"  - {iss}")
   else:
-    lines.append("- **Integrity Status**: ALL DETERMINISTIC CHECKS PASSED")
+    lines.append("- **Integrity Status**: all completed mandatory checks passed. Review any advisory or unverified items above.")
 
   return len(issues) == 0, changed, "\n".join(lines)
+
+
+# Two slots per session. An incomplete write or lost acknowledgement only affects
+# the inactive slot. The active slot and trusted manifest digest stay in the host.
+_CHECKPOINT_SCRIPT = r"""
+from contextlib import ExitStack
+from pathlib import Path
+import hashlib, json, os, shutil, sys, tempfile, zipfile
+
+cfg = json.load(sys.stdin)
+roots = [Path(r) for r in cfg["roots"] if r and Path(r).parent != Path(r)]
+work = Path("/tmp/ple_work")
+store = Path("/tmp/ple_snapshots")
+store.mkdir(mode=0o700, exist_ok=True)
+if store.resolve() != store:
+    raise ValueError("snapshot directory redirected")
+slot = store / (cfg["slot"] + ".zip")
+limit = 250 * 1024 * 1024
+
+def checked(path, script=False):
+    p = Path(path)
+    allowed = (p.parent == work and p.suffix == ".py") if script else any(r in p.parents for r in roots)
+    if not allowed or not p.is_absolute() or p.resolve() != p or p.is_symlink():
+        raise ValueError("unsafe checkpoint path")
+    if any(part in (".git", ".apps_data", ".helpers_cache") for part in p.parts):
+        raise ValueError("not a deliverable")
+    if p.exists() and not p.is_file():
+        raise ValueError("not a regular file")
+    return p
+
+def reader_digest(src):
+    h = hashlib.sha256()
+    for block in iter(lambda: src.read(1 << 20), b""):
+        h.update(block)
+    return h.hexdigest()
+
+def digest(path):
+    with path.open("rb") as src:
+        return reader_digest(src)
+
+def save():
+    items = cfg["items"]
+    paths = [checked(row["path"]) for row in items]
+    if not paths or len(set(paths)) != len(paths):
+        raise ValueError("empty or duplicate deliverables")
+    # Match the generator scope used by the stale-output audit.
+    generators = [checked(p, True) for p in sorted(work.glob("*.py"))]
+    parents = {p.parent for p in paths}
+    manifest = {"files": [], "existing": [str(p) for d in parents for p in d.iterdir()]}
+    total = 0
+    fd, tmp = tempfile.mkstemp(dir=store)
+    try:
+        with os.fdopen(fd, "wb") as stream, zipfile.ZipFile(stream, "w") as z:
+            for i, p in enumerate(paths + generators):
+                st = p.stat()
+                total += st.st_size
+                if total > limit:
+                    raise ValueError("snapshot byte budget exceeded")
+                if i < len(items) and items[i].get("size", st.st_size) != st.st_size:
+                    raise ValueError("deliverable changed after audit")
+                sha = digest(p)
+                z.write(p, str(i))
+                after = p.stat()
+                if (after.st_size, after.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
+                    raise ValueError("file changed during checkpoint")
+                manifest["files"].append([str(p), sha, st.st_mtime_ns, st.st_mode & 0o777])
+            raw = json.dumps(manifest).encode()
+            z.writestr("manifest", raw)
+        with zipfile.ZipFile(tmp) as z:
+            if z.read("manifest") != raw:
+                raise ValueError("incomplete checkpoint")
+            for i, row in enumerate(manifest["files"]):
+                with z.open(str(i)) as src:
+                    if reader_digest(src) != row[1]:
+                        raise ValueError("checkpoint verification failed")
+        os.replace(tmp, slot)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    return {"count": len(paths), "digest": hashlib.sha256(raw).hexdigest()}
+
+def restore():
+    with zipfile.ZipFile(slot) as z, ExitStack() as stack:
+        raw = z.read("manifest")
+        if hashlib.sha256(raw).hexdigest() != cfg["digest"]:
+            raise ValueError("checkpoint manifest changed")
+        manifest = json.loads(raw)
+        entries = manifest["files"]
+        count = cfg["count"]
+        if len(entries) < count or z.namelist() != [str(i) for i in range(len(entries))] + ["manifest"]:
+            raise ValueError("incomplete checkpoint")
+        paths = [checked(row[0], i >= count) for i, row in enumerate(entries)]
+        parents = {p.parent for p in paths[:count]}
+        existing = set(manifest["existing"])
+        # Only undo positively identified additions next to a saved output.
+        # Ignore all pre-existing inputs, other directories, and modified files.
+        extras = set()
+        for item in cfg["items"]:
+            p = Path(item["path"])
+            if (item.get("status") == "new" and p.parent in parents and str(p) not in existing
+                    and p not in paths and p.is_file() and not p.name.startswith(".")):
+                extras.add(checked(p))
+        extras.update(checked(p, True) for p in work.glob("*.py") if p not in paths)
+        plan = []
+        for i, p in enumerate(paths + sorted(extras)):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            # Stage on the target filesystem so every replacement is atomic.
+            td = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=p.parent, prefix=".ple-stage-")))
+            staged = None
+            if i < len(entries):
+                _, sha, mtime, mode = entries[i]
+                staged = td / "new"
+                with z.open(str(i)) as src, staged.open("xb") as out:
+                    shutil.copyfileobj(src, out)
+                if digest(staged) != sha:
+                    raise ValueError("checkpoint payload changed")
+                os.chmod(staged, mode)
+                os.utime(staged, ns=(mtime, mtime))
+            plan.append((p, staged, td / "prior"))
+        undo = []
+        try:
+            for p, staged, backup in plan:
+                had_file = p.exists()
+                if had_file:
+                    try:
+                        os.link(p, backup)
+                    except OSError:
+                        shutil.copy2(p, backup)
+                if staged:
+                    os.replace(staged, p)
+                else:
+                    p.unlink()
+                undo.append((p, backup if had_file else None))
+            if any(digest(p) != row[1] for p, row in zip(paths, entries)):
+                raise ValueError("incomplete restore")
+        except BaseException:
+            for p, backup in reversed(undo):
+                if backup is not None:
+                    os.replace(backup, p)
+                else:
+                    p.unlink(missing_ok=True)
+            raise
+    return {"count": count, "digest": cfg["digest"]}
+
+print(json.dumps(save() if cfg["op"] == "save" else restore()))
+"""
+
+
+async def _checkpoint(session, op, items):
+  best = vars(session).get("_ple_checkpoint")
+  if op == "restore" and best is None:
+    return 0
+  if op == "save":
+    if not items:
+      return 0
+    # Never overwrite the best slot before the new archive is fully acknowledged.
+    prefix, slot = (best["prefix"], 1 - best["active"]) if best else (uuid.uuid4().hex, 0)
+    state = {"prefix": prefix, "active": slot, "slot": f"{prefix}-{slot}", "count": len(items)}
+  else:
+    state = best
+  payload = dict(state, op=op, items=items, roots=[session.workdir, "/app", "/filesystem"])
+  b64 = base64.b64encode(_CHECKPOINT_SCRIPT.encode()).decode("ascii")
+  cmd = (
+      f"python3 -c 'import base64; exec(base64.b64decode(\"{b64}\").decode())'"
+      f" <<'__PLE_SNAP_EOF__'\n{json.dumps(payload)}\n__PLE_SNAP_EOF__"
+  )
+  try:
+    res = await session.exec(cmd, timeout_sec=60)
+    if res.get("exit_code") != 0 or res.get("timed_out") or res.get("truncated"):
+      raise ValueError(f"container exit {res.get('exit_code')}: {(res.get('output') or '')[-160:]}")
+    receipt = json.loads(res["output"])
+    if receipt["count"] != state["count"] or not re.fullmatch("[0-9a-f]{64}", receipt["digest"]):
+      raise ValueError("incomplete checkpoint receipt")
+    if op == "save":
+      session._ple_checkpoint = dict(state, digest=receipt["digest"])
+    elif receipt["digest"] != state["digest"]:
+      raise ValueError("checkpoint receipt mismatch")
+    return state["count"]
+  except taskbridge.Cancelled:
+    raise
+  except Exception as exc:
+    await session.log(f"checkpoint {op} failed: {exc}")
+    return 0
 
 
 async def snapshot_deliverables(
     session: taskbridge.Session,
     changed_files: list[dict[str, Any]],
 ) -> bool:
-  """Snapshots clean deliverables into `/tmp/ple_snapshots/best` (Checkpoint Ratchet)."""
-  paths = [item["path"] for item in changed_files if item.get("path")][:80]
-  if not paths:
-    return False
-  script = r"""
-import json, os, shutil, sys
-paths = json.load(sys.stdin)
-snap_dir = "/tmp/ple_snapshots/best"
-if os.path.isdir(snap_dir):
-    shutil.rmtree(snap_dir, ignore_errors=True)
-os.makedirs(snap_dir, exist_ok=True)
-manifest = []
-total_bytes = 0
-for idx, p in enumerate(paths):
-    if not os.path.isfile(p):
-        continue
-    sz = os.path.getsize(p)
-    if total_bytes + sz > 250 * 1024 * 1024:
-        continue
-    dst = os.path.join(snap_dir, f"f_{idx}")
-    shutil.copy2(p, dst)
-    manifest.append({"src": p, "dst": dst, "size": sz})
-    total_bytes += sz
-with open("/tmp/ple_snapshots/best_manifest.json", "w", encoding="utf-8") as mf:
-    json.dump(manifest, mf)
-print(json.dumps({"saved": len(manifest), "bytes": total_bytes}))
-"""
-  b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
-  payload = json.dumps(paths)
-  cmd = (
-      f"python3 -c 'import base64; exec(base64.b64decode(\"{b64}\").decode())'"
-      f" <<'__PLE_SNAP_EOF__'\n{payload}\n__PLE_SNAP_EOF__"
-  )
-  try:
-    res = await session.exec(cmd, timeout_sec=30)
-    return res.get("exit_code") == 0
-  except Exception:
-    return False
+  """Publish only complete verified snapshots. Keep the last on any failure."""
+  return bool(await _checkpoint(session, "save", changed_files))
 
 
-async def restore_deliverables(session: taskbridge.Session) -> int:
-  """Restores the last clean Checkpoint Ratchet snapshot if deliverables regressed."""
-  script = r"""
-import json, os, shutil
-mpath = "/tmp/ple_snapshots/best_manifest.json"
-if not os.path.isfile(mpath):
-    print("0")
-    raise SystemExit(0)
-manifest = json.load(open(mpath, "r", encoding="utf-8"))
-restored = 0
-for item in manifest:
-    src, dst = item["src"], item["dst"]
-    if os.path.isfile(dst):
-        os.makedirs(os.path.dirname(src) or "/", exist_ok=True)
-        shutil.copy2(dst, src)
-        restored += 1
-print(str(restored))
-"""
-  b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
-  cmd = f"python3 -c 'import base64; exec(base64.b64decode(\"{b64}\").decode())'"
-  try:
-    res = await session.exec(cmd, timeout_sec=30)
-    return int((res.get("output") or "0").strip().splitlines()[-1])
-  except Exception:
-    return 0
+async def restore_deliverables(
+    session: taskbridge.Session, changed_files: list[dict[str, Any]] | None = None,
+) -> int:
+  """Restore and verify all deliverables and generators. Zero means unconfirmed."""
+  return await _checkpoint(session, "restore", changed_files or [])

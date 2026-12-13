@@ -38,6 +38,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+import tool_evidence
+
 _SUPERSEDED_RE = re.compile(
     r"(?:^|[^a-z0-9])(?:superseded|obsolete|void|archive[d]?|old|draft|preliminary|cancelled)(?:$|[^a-z0-9])",
     re.I,
@@ -47,7 +49,7 @@ _REV_NUM_RE = re.compile(
     re.I,
 )
 _MANIFEST_FILE_RE = re.compile(
-    r"`?((?:/(?:filesystem|app|workspace)/[^\s`'\"]+))`?",
+    r"(/(?:filesystem|app|workspace)/(?:[^\x60\r\n]+(?=\x60)|[^\s\x60'\"]+))",
     re.I,
 )
 _DOC_EXTS = frozenset({
@@ -58,15 +60,6 @@ _ARCHIVE_EXTS = frozenset({".zip"})
 _SOLVER_EXTS = frozenset({".py", ".json", ".csv", ".xlsx", ".xlsm"})
 _DELIV_WRITE_RE = re.compile(
     r"\.save\s*\(|to_excel\s*\(|ZipFile\s*\([^)\n]*['\"]w|\bzip\s+-[a-z]*[ru]?|\bcp\s+|\bmv\s+|(?<![<>])>(?!=)",
-    re.I,
-)
-_MCP_MUTATING_RE = re.compile(
-    r"(?:^|__|_)(?:send|create|update|delete|remove|close|post|submit|write|edit|"
-    r"reply|approve|reject|set|put|patch|add|append|open_work|assign)(?:_|$)",
-    re.I,
-)
-_MCP_READ_RE = re.compile(
-    r"(?:^|__|_)(?:list|get|read|search|find|query|select|fetch|show|view|inbox)(?:_|$)",
     re.I,
 )
 _UNIT_FACT_RE = re.compile(
@@ -193,6 +186,7 @@ class MCPActionNode:
   turn: int
   summary: str
   verified_readback: bool = False
+  target: tuple[str, str, str] | None = None
 
 
 class EngineeringMemoryGraph:
@@ -207,12 +201,12 @@ class EngineeringMemoryGraph:
     self.turn: int = 0
     self.silent: bool = silent
     self.docs: dict[str, DocNode] = {}          # lower(path) -> DocNode
-    self.basename_index: dict[str, list[str]] = {}  # lower(basename) -> [lower(path)]
     self.facts: list[FactNode] = []
     self.active_fact_by_key: dict[str, FactNode] = {}
     self.constraints: dict[str, ConstraintNode] = {}
     self.deliverables: dict[str, DeliverableNode] = {}
     self.mcp_actions: list[MCPActionNode] = []
+    self._mcp_cursor = 0
     self.edges: list[tuple[str, str, str]] = []  # (src, rel, dst)
 
     self.last_solver_edit_turn: int = 0
@@ -282,7 +276,6 @@ class EngineeringMemoryGraph:
             revision=rev_label,
         )
         self.docs[low_p] = node
-        self.basename_index.setdefault(bn.lower(), []).append(low_p)
         added += 1
         if rev_rank is not None:
           parent_dir = posixpath.dirname(low_p)
@@ -306,19 +299,27 @@ class EngineeringMemoryGraph:
   def _mark_doc_read(self, ref: str) -> None:
     if not ref:
       return
-    low = ref.strip().lower()
-    if low in self.docs:
-      d = self.docs[low]
+    d = self.docs.get(posixpath.normpath(ref.strip()).lower())
+    if d and not d.read:
       d.read = True
-      if d.first_read_turn is None:
-        d.first_read_turn = self.turn
-      return
-    bn = posixpath.basename(low)
-    for k in self.basename_index.get(bn, []):
-      d = self.docs[k]
-      d.read = True
-      if d.first_read_turn is None:
-        d.first_read_turn = self.turn
+      d.first_read_turn = self.turn
+      if _HIGH_SHOCK_DOC_RE.search(d.basename):
+        self.record_engineering_shock(
+            trigger=f"late high-authority doc {d.basename!r}",
+            origin_hint=d.basename,
+        )
+
+  def _observe_mcp(self, event: tool_evidence.MCPEvent) -> None:
+    if event.write:
+      self.mcp_actions.append(MCPActionNode(
+          tool=event.tool, turn=self.turn, summary="confirmed", target=event.target,
+      ))
+    elif event.target:
+      # A read-back confirms the latest operation on that exact object only.
+      for action in reversed(self.mcp_actions):
+        if action.target == event.target:
+          action.verified_readback = True
+          break
 
   def upsert_fact(self, key: str, value: str, unit: str, source: str) -> FactNode:
     """Insert a temporal Fact node, superseding prior conflicting values cleanly."""
@@ -405,7 +406,6 @@ class EngineeringMemoryGraph:
   ) -> str:
     """Update temporal Memory Graph from completed tool batch; emit selective 1-hop card if needed."""
     self.turn += 1
-    mcp_set = mcp_names or set()
     wrote_solver_or_table = False
     wrote_zip = False
     solver_ref = ""
@@ -418,23 +418,17 @@ class EngineeringMemoryGraph:
         self.ingest_contract(shared_state.get("contract") or {})
         continue
 
+      for path in tool_evidence.opened_paths(cname, args, res_txt):
+        self._mark_doc_read(path)
+        if cname in ("inspect_spreadsheet", "inspect_ifc", "inspect_dxf"):
+          self._extract_facts_from_text(res_txt, source=posixpath.basename(path), max_facts=2)
+
+      if not res_txt.strip() or res_txt.lstrip().lower().startswith("error:"):
+        continue
       if isinstance(args, dict) and args.get("path"):
         p = str(args["path"])
         ext = posixpath.splitext(p)[1].lower()
-        if cname in (
-            "read_file", "inspect_pdf_pages", "inspect_pdf_vectors", "inspect_image",
-            "inspect_ifc", "inspect_spreadsheet", "inspect_docx", "inspect_dxf", "inspect_email",
-        ):
-          was_unread = (p.strip().lower() in self.docs and not self.docs[p.strip().lower()].read)
-          self._mark_doc_read(p)
-          if was_unread and _HIGH_SHOCK_DOC_RE.search(posixpath.basename(p)):
-            self.record_engineering_shock(
-                trigger=f"late high-authority doc `{posixpath.basename(p)}`",
-                origin_hint=posixpath.basename(p),
-            )
-          if cname in ("inspect_spreadsheet", "inspect_ifc", "inspect_dxf"):
-            self._extract_facts_from_text(res_txt, source=posixpath.basename(p), max_facts=2)
-        elif cname in ("write_file", "edit_file"):
+        if cname in ("write_file", "edit_file"):
           if not p.startswith("/tmp/"):
             dnode = self.register_deliverable(p, status="written")
             dnode.status = "written"
@@ -452,12 +446,8 @@ class EngineeringMemoryGraph:
       elif cname == "bash" and isinstance(args, dict) and args.get("command"):
         cmd = str(args["command"])
         low_cmd = cmd.lower()
-        # Mark referenced corpus files as read
-        for m in _MANIFEST_FILE_RE.finditer(cmd):
-          self._mark_doc_read(m.group(1))
-        for bn in list(self.basename_index.keys()):
-          if bn in low_cmd:
-            self._mark_doc_read(bn)
+        if res_txt.partition("\n")[0] != "exit code 0":
+          continue
         # Detect genuine deliverable writes and solver/table edits (never read-only scripts!)
         is_mutating_cmd = bool(_DELIV_WRITE_RE.search(cmd))
         if is_mutating_cmd:
@@ -475,25 +465,12 @@ class EngineeringMemoryGraph:
             if not wrote_zip:
               wrote_solver_or_table = True
               solver_ref = "bash_script"
-        if "verify_constraints.py" in low_cmd and "exit code 0" in res_txt.lower():
-          for c in self.constraints.values():
-            c.verified = True
 
-      elif cname == "search_documents":
-        for m in _MANIFEST_FILE_RE.finditer(res_txt):
-          self._mark_doc_read(m.group(1))
-
-      # Track MCP write & readback edges
-      eff_mcp = str(args.get("tool", "")) if (cname == "mcp_call" and isinstance(args, dict)) else (cname if cname in mcp_set else "")
-      if eff_mcp:
-        if _MCP_MUTATING_RE.search(eff_mcp):
-          self.mcp_actions.append(
-              MCPActionNode(tool=eff_mcp, turn=self.turn, summary=res_txt[:100].replace("\n", " "))
-          )
-        elif _MCP_READ_RE.search(eff_mcp):
-          for act in self.mcp_actions:
-            if not act.verified_readback:
-              act.verified_readback = True
+    events, self._mcp_cursor = tool_evidence.turn_mcp_events(
+        shared_state, self._mcp_cursor, executed, mcp_names,
+    )
+    for event in events:
+      self._observe_mcp(event)
 
     # Sync any read_files tracked by serve.py
     for rf in shared_state.get("read_files") or ():

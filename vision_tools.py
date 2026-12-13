@@ -18,6 +18,7 @@ import base64
 import collections
 import email
 import email.policy
+import hashlib
 import io
 import json
 import math
@@ -31,11 +32,12 @@ import openpyxl
 from PIL import Image, ImageDraw
 import pymupdf as fitz
 import taskbridge
+from ifc_spatial import SPATIAL_CHECKS
 
 MAX_IMAGE_DIM = 1600
 MAX_PAGES_PER_CALL = 4
 _OCR_ENGINE: Any = False  # lazy singleton: False=uninitialized, None=unavailable
-_OCR_CACHE: dict[tuple[str, int, str], str] = {}
+_OCR_CACHE: dict[tuple[str, int, str, tuple[int, int], bytes], str] = {}
 
 
 def _get_ocr_engine() -> Any:
@@ -51,6 +53,19 @@ def _get_ocr_engine() -> Any:
   return _OCR_ENGINE
 
 
+def _ocr_pixels(img: Image.Image) -> Image.Image:
+  """Use the same bounded RGB pixels for both the cache and recognition."""
+  rgb = img if img.mode == "RGB" else img.convert("RGB")
+  w, h = rgb.size
+  if max(w, h) > 2200:
+    scale = 2200.0 / float(max(w, h))
+    rgb = rgb.resize(
+        (max(1, int(w * scale)), max(1, int(h * scale))),
+        Image.Resampling.LANCZOS,
+    )
+  return rgb
+
+
 def _ocr_pil_sync(img: Image.Image) -> str:
   """Runs offline OCR on a PIL image and reconstructs reading-order lines."""
   engine = _get_ocr_engine()
@@ -58,15 +73,7 @@ def _ocr_pil_sync(img: Image.Image) -> str:
     return ""
   try:
     import numpy as np  # type: ignore
-    rgb = img.convert("RGB")
-    w, h = rgb.size
-    if max(w, h) > 2200:
-      scale = 2200.0 / float(max(w, h))
-      rgb = rgb.resize(
-          (max(1, int(w * scale)), max(1, int(h * scale))),
-          Image.Resampling.LANCZOS,
-      )
-    arr = np.asarray(rgb)
+    arr = np.asarray(img)
     result, _ = engine(arr)
     if not result:
       return ""
@@ -114,13 +121,16 @@ async def ocr_pil_image(
     img: Image.Image, *, cache_key: tuple[str, int, str] | None = None
 ) -> str:
   """Async wrapper around `_ocr_pil_sync` with bounded in-memory caching."""
-  if cache_key is not None and cache_key in _OCR_CACHE:
-    return _OCR_CACHE[cache_key]
-  txt = await asyncio.to_thread(_ocr_pil_sync, img)
+  pixels = _ocr_pixels(img)
   if cache_key is not None:
+    key = (*cache_key, pixels.size, hashlib.sha256(pixels.tobytes()).digest())
+    if key in _OCR_CACHE:
+      return _OCR_CACHE[key]
+  txt = await asyncio.to_thread(_ocr_pil_sync, pixels)
+  if cache_key is not None and txt:
     if len(_OCR_CACHE) >= 256:
       _OCR_CACHE.pop(next(iter(_OCR_CACHE)), None)
-    _OCR_CACHE[cache_key] = txt
+    _OCR_CACHE[key] = txt
   return txt
 EXCEL_ERRORS = frozenset({
     "#REF!",
@@ -430,10 +440,10 @@ async def inspect_pdf_pages(
         elif txt:
           notes.append(txt)
         else:
-          notes.append("(no embedded text layer; inspect attached rendered image)")
+          notes.append("(no embedded text or OCR result on this page)")
   doc.close()
   notes.append(
-      "\n[Visual frame(s) attached below."
+      "\n[Visual frame(s) rendered. Only frames listed in the visual message are available."
       + (
           " Read exact [0.0..1.0] coordinates from the grid border to pass `crop=[x0,y0,x1,y1]`."
           if show_grid
@@ -473,9 +483,9 @@ async def inspect_image(
   url, rw, rh = _encode_pil_png(img)
   label = f"{full_path}" + (f" crop={list(crop_box)}" if crop_box else "")
   note = (
-      f"Image `{full_path}` (original {orig_w}x{orig_h}px -> sent {rw}x{rh}px"
+      f"Image `{full_path}` (original {orig_w}x{orig_h}px -> rendered {rw}x{rh}px"
       + (f", crop={list(crop_box)}" if crop_box else (", [0..1] coord grid overlaid" if show_grid else ""))
-      + "). Visual frame attached below."
+      + ")."
   )
   if ocr:
     ocr_txt = await ocr_pil_image(
@@ -1343,221 +1353,21 @@ async def inspect_pdf_vectors(
     doc.close()
 
 
-IFC_INSPECT_SCRIPT = r"""
+IFC_INSPECT_SCRIPT = SPATIAL_CHECKS + r"""
 import json, sys
 
-path = sys.argv[1]
-clearance_m = float(sys.argv[2]) / 1000.0
-
 try:
-    import ifcopenshell
-    import ifcopenshell.geom
-except ImportError as exc:
-    print(json.dumps({"error": f"ifcopenshell unavailable: {exc}"}))
+    result = _ifc_scan_file(sys.argv[1], float(sys.argv[3]) if len(sys.argv)>3 else 2., float(sys.argv[2]))
+except Exception as exc:
+    print(json.dumps({"error": f"IFC scan failed: {exc}"}))
     raise SystemExit(0)
 
+boxes = result.pop("boxes")
 try:
     import numpy as np
     HAS_NUMPY_3D = True
 except ImportError:
     HAS_NUMPY_3D = False
-
-def _sample_surface_pts(verts, faces, max_pts=220):
-    if not HAS_NUMPY_3D:
-        return None
-    v = np.asarray(verts, dtype=np.float64).reshape(-1, 3)
-    if len(v) == 0:
-        return None
-    if not faces or len(faces) < 3:
-        if len(v) > max_pts:
-            idx = np.linspace(0, len(v) - 1, max_pts, dtype=int)
-            return v[idx]
-        return v
-    f = np.asarray(faces, dtype=np.int32).reshape(-1, 3)
-    v0, v1, v2 = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
-    centroids = (v0 + v1 + v2) / 3.0
-    bary = [centroids]
-    for wu, wv in ((0.18, 0.18), (0.64, 0.18), (0.18, 0.64), (0.45, 0.45), (0.50, 0.0), (0.0, 0.50), (0.50, 0.50)):
-        ww = 1.0 - wu - wv
-        bary.append(wu * v0 + wv * v1 + ww * v2)
-    pts = np.vstack([v] + bary)
-    if len(pts) > max_pts:
-        idx = np.linspace(0, len(pts) - 1, max_pts, dtype=int)
-        pts = pts[idx]
-    return pts
-
-model = ifcopenshell.open(path)
-settings = ifcopenshell.geom.settings()
-settings.set(settings.USE_WORLD_COORDS, True)
-
-STRUCT = {
-    "IfcColumn", "IfcBeam", "IfcWall", "IfcWallStandardCase", "IfcSlab",
-    "IfcFooting", "IfcRoof", "IfcMember", "IfcPlate", "IfcStair",
-    "IfcCovering", "IfcDoor", "IfcWindow", "IfcFurniture",
-    "IfcUnitaryEquipment", "IfcElectricDistributionBoard",
-    "IfcFireSuppressionTerminal", "IfcBuildingElementProxy",
-}
-MEP = {
-    "IfcPipeSegment", "IfcDuctSegment", "IfcCableCarrierSegment",
-    "IfcCableSegment", "IfcDistributionFlowElement", "IfcFlowSegment",
-    "IfcFlowTerminal", "IfcFlowController", "IfcEnergyConversionDevice",
-    "IfcFlowMovingDevice", "IfcFlowStorageDevice", "IfcDistributionElement",
-}
-
-boxes = []
-surf_pts = []
-z_bands = {}
-counts = {}
-subtypes = {}
-for elem in model.by_type("IfcProduct"):
-    cls = elem.is_a()
-    if cls in ("IfcSite", "IfcBuilding", "IfcBuildingStorey", "IfcSpace", "IfcOpeningElement", "IfcGrid"):
-        continue
-    counts[cls] = counts.get(cls, 0) + 1
-    pt = str(getattr(elem, "PredefinedType", None) or "").strip()
-    if pt:
-        key_pt = f"{cls}[{pt}]"
-        subtypes[key_pt] = subtypes.get(key_pt, 0) + 1
-    if not getattr(elem, "Representation", None) or len(boxes) >= 800:
-        continue
-    try:
-        shape = ifcopenshell.geom.create_shape(settings, elem)
-        verts = shape.geometry.verts
-        faces = getattr(shape.geometry, "faces", None)
-        if not verts or len(verts) < 9:
-            continue
-        xs, ys, zs = verts[0::3], verts[1::3], verts[2::3]
-        bb = (min(xs), min(ys), min(zs), max(xs), max(ys), max(zs))
-        nm = str(getattr(elem, "Name", None) or getattr(elem, "Tag", None) or elem.GlobalId)[:48]
-        grp = "struct" if cls in STRUCT else ("mep" if cls in MEP else cls)
-        boxes.append((cls, nm, grp, bb))
-        surf_pts.append(_sample_surface_pts(verts, faces))
-        if cls not in z_bands:
-            z_bands[cls] = [bb[2], bb[5]]
-        else:
-            z_bands[cls][0] = min(z_bands[cls][0], bb[2])
-            z_bands[cls][1] = max(z_bands[cls][1], bb[5])
-    except Exception:
-        continue
-
-def _true_surf_dist(i, j):
-    if not HAS_NUMPY_3D or surf_pts[i] is None or surf_pts[j] is None:
-        return 0.0
-    pa, pb = surf_pts[i], surf_pts[j]
-    d2 = np.sum((pa[:, None, :] - pb[None, :, :]) ** 2, axis=-1)
-    return float(np.sqrt(np.min(d2)))
-
-tol = 0.002 - clearance_m
-clashes = []
-aabb_false_filtered = 0
-for i in range(len(boxes)):
-    c1, n1, g1, b1 = boxes[i]
-    for j in range(i + 1, len(boxes)):
-        c2, n2, g2, b2 = boxes[j]
-        if not ((g1 == "mep" and g2 == "struct") or (g2 == "mep" and g1 == "struct") or (g1 == "mep" and g2 == "mep")):
-            continue
-        if c1 == c2:
-            ox = min(b1[3], b2[3]) - max(b1[0], b2[0])
-            oy = min(b1[4], b2[4]) - max(b1[1], b2[1])
-            oz = min(b1[5], b2[5]) - max(b1[2], b2[2])
-            if ox > 0.002 and oy > 0.002 and oz > 0.002:
-                sdist = _true_surf_dist(i, j)
-                if sdist > 0.14:
-                    aabb_false_filtered += 1
-                    continue
-                clashes.append({
-                    "a": f"{c1}({n1})",
-                    "b": f"{c2}({n2})",
-                    "overlap_m": [round(ox, 4), round(oy, 4), round(oz, 4)],
-                    "surf_dist_mm": round(sdist * 1000.0, 1),
-                    "z_m": [round(max(b1[2], b2[2]), 3), round(min(b1[5], b2[5]), 3)],
-                })
-            elif clearance_m > 0 and ox > 0.05 and oy > 0.05 and -clearance_m < oz <= 0.002:
-                sdist = _true_surf_dist(i, j)
-                if sdist > clearance_m + 0.10:
-                    aabb_false_filtered += 1
-                    continue
-                clashes.append({
-                    "a": f"{c1}({n1})",
-                    "b": f"{c2}({n2})",
-                    "overlap_m": [round(ox, 4), round(oy, 4), round(oz, 4)],
-                    "surf_dist_mm": round(sdist * 1000.0, 1),
-                    "z_m": [round(min(b1[5], b2[5]), 3), round(max(b1[2], b2[2]), 3)],
-                })
-            if len(clashes) >= 40:
-                break
-            continue
-        ox = min(b1[3], b2[3]) - max(b1[0], b2[0])
-        if ox <= tol:
-            continue
-        oy = min(b1[4], b2[4]) - max(b1[1], b2[1])
-        if oy <= tol:
-            continue
-        oz = min(b1[5], b2[5]) - max(b1[2], b2[2])
-        if oz <= tol:
-            continue
-        sdist = _true_surf_dist(i, j)
-        if sdist > max(0.14, clearance_m + 0.08):
-            aabb_false_filtered += 1
-            continue
-        clashes.append({
-            "a": f"{c1}({n1})",
-            "b": f"{c2}({n2})",
-            "overlap_m": [round(ox, 4), round(oy, 4), round(oz, 4)],
-            "surf_dist_mm": round(sdist * 1000.0, 1),
-            "z_m": [round(max(b1[2], b2[2]), 3), round(min(b1[5], b2[5]), 3)],
-        })
-        if len(clashes) >= 40:
-            break
-    if len(clashes) >= 40:
-        break
-
-# MOF-inspired 3D MEP Coordination-Degree & Connected-Components Topology (pure numpy + BFS, zero scipy required!)
-mep_indices = [idx for idx, (_, _, grp, _) in enumerate(boxes) if grp == "mep"]
-mep_topology = {}
-if HAS_NUMPY_3D and len(mep_indices) >= 2:
-    nm_mep = len(mep_indices)
-    adj_list = [[] for _ in range(nm_mep)]
-    for a_i in range(nm_mep):
-        gi = mep_indices[a_i]
-        bi = boxes[gi][3]
-        for b_i in range(a_i + 1, nm_mep):
-            gj = mep_indices[b_i]
-            bj = boxes[gj][3]
-            if (bi[0] - bj[3]) > 0.06 or (bj[0] - bi[3]) > 0.06 or (bi[1] - bj[4]) > 0.06 or (bj[1] - bi[4]) > 0.06 or (bi[2] - bj[5]) > 0.06 or (bj[2] - bi[5]) > 0.06:
-                continue
-            if _true_surf_dist(gi, gj) <= 0.045:
-                adj_list[a_i].append(b_i)
-                adj_list[b_i].append(a_i)
-    seen_m = [False] * nm_mep
-    n_comp = 0
-    for start_m in range(nm_mep):
-        if seen_m[start_m]:
-            continue
-        n_comp += 1
-        q_m = [start_m]
-        seen_m[start_m] = True
-        while q_m:
-            cur_m = q_m.pop()
-            for nb_m in adj_list[cur_m]:
-                if not seen_m[nb_m]:
-                    seen_m[nb_m] = True
-                    q_m.append(nb_m)
-    degs = [len(nb) for nb in adj_list]
-    floating = [
-        f"{boxes[mep_indices[k]][0]}({boxes[mep_indices[k]][1]})"
-        for k in range(nm_mep)
-        if degs[k] == 0 and boxes[mep_indices[k]][0] in ("IfcPipeSegment", "IfcDuctSegment", "IfcCableCarrierSegment")
-    ]
-    mep_topology = {
-        "mep_elements": nm_mep,
-        "connected_components": n_comp,
-        "deg0_isolated": sum(1 for d in degs if d == 0),
-        "deg1_terminal": sum(1 for d in degs if d == 1),
-        "deg2_run": sum(1 for d in degs if d == 2),
-        "deg3plus_branch": sum(1 for d in degs if d >= 3),
-        "floating_segments": floating[:12],
-    }
 
 # Universal BIM vertical clearance summary
 vert_gaps = []
@@ -1589,7 +1399,7 @@ mep_z_mins = [b[2] for _, _, b in mep_boxes if b[2] > floor_z + 0.5]
 lowest_overhead_mep = round(min(mep_z_mins), 3) if mep_z_mins else None
 clear_headroom_m = round(lowest_overhead_mep - floor_z, 3) if lowest_overhead_mep is not None else None
 
-# MOF-inspired Pure-NumPy 3D Exact Clearance Field & Percolation Bottleneck Solver (`PLD` / `LCD`)
+# Grid approximation of structure-only clearance using world-coordinate boxes.
 percolation = {}
 struct_boxes = [b for _, _, g, b in boxes if g == "struct"]
 if HAS_NUMPY_3D and len(struct_boxes) >= 2:
@@ -1666,18 +1476,10 @@ if HAS_NUMPY_3D and len(struct_boxes) >= 2:
             }
 
 print(json.dumps({
-    "schema": model.schema,
-    "counts": counts,
-    "subtypes": subtypes,
-    "geom_checked": len(boxes),
-    "z_bands_m": {k: [round(v[0], 3), round(v[1], 3)] for k, v in sorted(z_bands.items())},
+    **result,
     "floor_top_z_m": round(floor_z, 3),
     "lowest_overhead_mep_z_m": lowest_overhead_mep,
     "implied_clear_headroom_m": clear_headroom_m,
-    "clash_count": len(clashes),
-    "aabb_false_clashes_filtered": aabb_false_filtered,
-    "clashes": clashes,
-    "mep_topology": mep_topology,
     "percolation_3d": percolation,
     "tightest_mep_vert_gaps": vert_gaps[:15],
 }, ensure_ascii=False))
@@ -1688,15 +1490,16 @@ async def inspect_ifc(
     session: taskbridge.Session,
     path: str,
     clearance_mm: float = 0.0,
+    tolerance_mm: float = 2.0,
 ) -> str:
   """Runs universal 3D IFC entity, Z-elevation band, and solid/clearance clash inspection."""
   full_path = _resolve(session, path)
   b64 = base64.b64encode(IFC_INSPECT_SCRIPT.encode("utf-8")).decode("ascii")
-  payload = json.dumps({"path": full_path, "clearance_mm": float(clearance_mm or 0.0)})
+  payload = json.dumps({"path": full_path, "clearance_mm": float(clearance_mm or 0.0), "tolerance_mm": float(tolerance_mm)})
   wrapped = (
       "import base64, json, sys\n"
       "cfg = json.load(sys.stdin)\n"
-      "sys.argv = ['ifc_inspect', cfg['path'], str(cfg['clearance_mm'])]\n"
+      "sys.argv = ['ifc_inspect', cfg['path'], str(cfg['clearance_mm']), str(cfg['tolerance_mm'])]\n"
       f"exec(base64.b64decode('{b64}').decode())\n"
   )
   wb64 = base64.b64encode(wrapped.encode("utf-8")).decode("ascii")
@@ -1705,7 +1508,7 @@ async def inspect_ifc(
       f" <<'__PLE_IFC_EOF__'\n{payload}\n__PLE_IFC_EOF__"
   )
   res = await session.exec(cmd, timeout_sec=90)
-  if res.get("exit_code") != 0 or not res.get("output"):
+  if res.get("exit_code") != 0 or not res.get("output") or res.get("truncated") or res.get("timed_out"):
     return f"error: inspect_ifc failed ({res.get('exit_code')}): {res.get('output', '')[:500]}"
   raw = res["output"].strip()
   try:
@@ -1716,8 +1519,13 @@ async def inspect_ifc(
     return f"error: {data['error']}"
   lines = [
       f"IFC `{full_path}` | schema={data.get('schema')} | 3D shapes checked={data.get('geom_checked')} | clearance_margin={clearance_mm:.1f}mm",
-      f"Cross-Category Clashes / Clearance Violations: **{data.get('clash_count', 0)}**",
+      f"MEP vs MEP / other products, confirmed box or convex mesh intersections: **{data['hard_clash_count']}** hard overlaps (>{tolerance_mm:g} mm), "
+      f"**{data['clearance_count']}** clearance violations. Other pairs requiring review: {data['potential_count']}.",
   ]
+  if data.get("incomplete"):
+    lines.append("INCOMPLETE: " + "; ".join(data["incomplete"]))
+    for pair in data.get("potential", []):
+      lines.append(f"  - Check actual solids: {pair['a']} x {pair['b']}, AABB midpoint XYZ={pair['xyz_m']} m")
   if data.get("implied_clear_headroom_m") is not None:
     lines.append(
         f"Overhead MEP Clear Headroom: lowest overhead MEP soffit Z=`{data.get('lowest_overhead_mep_z_m')} m`"
@@ -1726,21 +1534,22 @@ async def inspect_ifc(
   perc = data.get("percolation_3d") or {}
   if perc:
     lines.append(
-        f"3D Free-Space Percolation (`PLD`/`LCD`): max unobstructed cavity `LCD={perc.get('lcd_max_cavity_m')} m` | "
+        f"Structure-only grid estimate (`PLD`/`LCD`): max cavity `LCD={perc.get('lcd_max_cavity_m')} m` | "
         f"X-corridor bottleneck `PLD_x={perc.get('pld_x_corridor_m')} m` | Y-corridor bottleneck `PLD_y={perc.get('pld_y_corridor_m')} m`"
     )
   mtopo = data.get("mep_topology") or {}
   if mtopo:
     fl_s = (
-        f" | ⚠️ FLOATING DISCONNECTED SEGMENTS: {', '.join(mtopo['floating_segments'][:6])}"
+        f" | Check isolated segments: {', '.join(mtopo['floating_segments'][:6])}"
         if mtopo.get("floating_segments")
         else ""
     )
     lines.append(
-        f"MEP Network Topology: `{mtopo.get('connected_components')}` connected sub-network(s) across `{mtopo.get('mep_elements')}` elements "
+        f"MEP proximity: `{mtopo.get('connected_components')}` component(s) across `{mtopo.get('mep_elements')}` elements "
         f"(deg0_isolated={mtopo.get('deg0_isolated')}, deg1_terminal={mtopo.get('deg1_terminal')}, "
         f"deg2_run={mtopo.get('deg2_run')}, deg3+_branch={mtopo.get('deg3plus_branch')}){fl_s}"
     )
+    lines.append(f"Components by service: {mtopo['service_components']} ({mtopo['method']}).")
   lines.append("\n### Entity Counts & Z-Elevation Bands (meters):")
   counts = data.get("counts") or {}
   subtypes = data.get("subtypes") or {}
@@ -1756,7 +1565,7 @@ async def inspect_ifc(
     lines.append("\n### Colliding / Clearance-Violating Pairs (sample up to 25):")
     for c in clashes[:25]:
       lines.append(
-          f"  - `{c['a']}` x `{c['b']}` | overlap={c['overlap_m']} m | z={c['z_m']} m"
+          f"  - `{c['a']}` x `{c['b']}` | {c['kind']} ({c['proof']}) | signed AABB overlap={c['overlap_m']} m | near XYZ={c['xyz_m']} m"
       )
   vgaps = data.get("tightest_mep_vert_gaps") or []
   if vgaps:

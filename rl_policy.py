@@ -27,7 +27,8 @@ Key theoretical properties:
   4. Online Sherman-Morrison Conjugate Updates from Verifiable Intrinsic Rewards:
      Updates `(theta_a, Sigma_a)` in O(d^2) pure-Python arithmetic (`< 0.05 ms`,
      zero external dependencies, zero task prompts/files stored) using container-verifiable
-     audit/verifier/pruner convergence and KV-cache efficiency signals.
+     evidence from matched deliverable checks. The legacy process proxy remains
+     available for replay. In shadow mode posterior updates are disabled.
 """
 
 from __future__ import annotations
@@ -35,7 +36,10 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+  from ontology_graph import OntologyScan
 
 
 STATE_DIM = 8
@@ -295,6 +299,43 @@ def compute_rrsi_annealed_budget(
   )
 
 
+def _scan_regression(pre: OntologyScan | None, post: OntologyScan | None) -> str:
+  """Protect previously observed checks and compare bounds by stable identity."""
+  if post is not None and post.status == "unknown":
+    return "ontology_scan_unavailable"
+  if pre is None:
+    return ""
+  if post is None or (pre.complete and not post.complete):
+    return "ontology_scan_unavailable"
+  if pre.coverage - post.coverage:
+    return "ontology_coverage_lost"
+  if post.hard_defects - pre.hard_defects:
+    return "new_hard_defect"
+  # Dropping a failing row or blanking its value is not evidence of repair.
+  pre_sizes, post_sizes = dict(pre.samples), dict(post.samples)
+  for defect in pre.hard_defects:
+    target = defect.rsplit("::", 1)[0]
+    if post_sizes.get(target, 0) < pre_sizes.get(target, 0):
+      return "ontology_samples_lost"
+  # Preserve each previously measured (asset, column) pair, even for a
+  # compliant column. New rows are allowed. Never infer identity by row order.
+  new_keys = dict(post.row_rosters)
+  for target, ids in pre.row_rosters:
+    if not ids.issubset(new_keys.get(target, frozenset())):
+      return "ontology_row_coverage_changed"
+  old_rows = dict(pre.row_excess)
+  for key, value in post.row_excess:
+    if key not in old_rows:
+      return "new_row_defect"
+    if value > old_rows[key] + 1e-4:
+      return "row_defect_worsened"
+  before = dict(pre.excess)
+  for key, value in post.excess:
+    if key in before and value > before[key] + 1e-4:
+      return "hard_defect_worsened"
+  return ""
+
+
 def should_prune_and_rollback_edit(
     *,
     round_idx: int,
@@ -304,13 +345,18 @@ def should_prune_and_rollback_edit(
     post_audit_ok: bool,
     pre_peak_utilization: float = 0.0,
     post_peak_utilization: float = 0.0,
+    pre_scan: OntologyScan | None = None,
+    post_scan: OntologyScan | None = None,
 ) -> tuple[bool, str]:
-  """RRSI Critic + L1 Pruner & Temporal Snapshot Rollback Gate."""
+  """Reject regressions. Only legacy calls without scan receipts compare counts."""
   if not has_clean_snapshot:
     return False, "no_clean_snapshot"
   if not post_audit_ok:
     return True, "post_audit_failed"
-  if post_defect_count > pre_defect_count and (
+  reason = _scan_regression(pre_scan, post_scan)
+  if reason:
+    return True, reason
+  if pre_scan is None and post_scan is None and post_defect_count > pre_defect_count and (
       round_idx >= 1 or post_defect_count >= pre_defect_count + 2
   ):
     return (
@@ -335,8 +381,29 @@ def compute_intrinsic_advantage(
     verifier_converged: bool,
     cache_hit_ratio: float,
     round_cost_norm: float,
+    grounded: bool = False,
+    pre_scan: OntologyScan | None = None,
+    post_scan: OntologyScan | None = None,
 ) -> float:
-  """Computes container-verifiable intrinsic convergence advantage `a_int in [-0.25, +0.30]`."""
+  """Bounded process proxy for replay or measured defect delta for live use.
+
+  A positive grounded signal requires actual repairs over comparable checked
+  outputs. Neither a PASS message nor a cache hit independently earns credit.
+  This is a within-task control signal, not a prediction of the evaluator score.
+  """
+  if grounded:
+    if post_audit_ok is False:
+      return -0.25
+    if (post_audit_ok is not True or not pre_scan or not post_scan
+        or not pre_scan.complete or not post_scan.complete):
+      return 0.0
+    if _scan_regression(pre_scan, post_scan):
+      return -0.20
+    repaired = len(pre_scan.hard_defects - post_scan.hard_defects)
+    fraction = repaired / max(1, len(pre_scan.hard_defects))
+    cost = min(1.5, max(0.0, float(round_cost_norm)))
+    return round(0.20 * fraction - 0.05 * cost, 5)
+
   r_int = (
       (0.45 if post_audit_ok else 0.0)
       + (0.45 if verifier_converged else 0.0)
@@ -442,16 +509,28 @@ class ParetoRLController:
       verifier_converged: bool,
       cache_hit_ratio: float,
       round_cost_norm: float,
+      grounded: bool = False,
+      update_online: bool = True,
+      pre_scan: OntologyScan | None = None,
+      post_scan: OntologyScan | None = None,
   ) -> float:
     adv = compute_intrinsic_advantage(
         post_audit_ok=post_audit_ok,
         verifier_converged=verifier_converged,
         cache_hit_ratio=cache_hit_ratio,
         round_cost_norm=round_cost_norm,
+        grounded=grounded,
+        pre_scan=pre_scan,
+        post_scan=post_scan,
     )
-    eff_eta = DEFAULT_ONLINE_ETA * max(0.05, float(decision.ood_gate))
-    update_posterior_online(decision.action, decision.phi, adv, eta=eff_eta)
-    self.session_updates += 1
+    # Even a zero reward shrinks posterior variance. Skip unobserved outcomes.
+    measured = post_audit_ok is False or (
+        post_audit_ok is True and pre_scan and post_scan and pre_scan.complete and post_scan.complete
+    )
+    if update_online and (not grounded or measured):
+      eff_eta = DEFAULT_ONLINE_ETA * max(0.05, float(decision.ood_gate))
+      update_posterior_online(decision.action, decision.phi, adv, eta=eff_eta)
+      self.session_updates += 1
     self.last_intrinsic_adv = adv
     return adv
 

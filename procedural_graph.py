@@ -30,19 +30,12 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+import tool_evidence
+
 DEFAULT_GRAPH_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "procedural_graph.json"
 )
 
-_MCP_MUTATING_RE = re.compile(
-    r"(?:^|__|_)(?:send|create|update|delete|remove|close|post|submit|write|edit|"
-    r"reply|approve|reject|set|put|patch|add|append|open_work|assign)(?:_|$)",
-    re.I,
-)
-_MCP_READ_RE = re.compile(
-    r"(?:^|__|_)(?:list|get|read|search|find|query|select|fetch|show|view|inbox)(?:_|$)",
-    re.I,
-)
 _FILE_EXT_RE = re.compile(
     r"[\w\-. ()/]+\.(xlsx|xlsm|xls|ifc|docx|doc|pdf|md|zip|csv|json|dxf|py)\b",
     re.I,
@@ -147,6 +140,8 @@ class ProceduralGraphRuntime:
       elist.sort(key=lambda x: int(x.get("priority", 50)), reverse=True)
 
     self.total_files = total_files
+    self._mcp_cursor = 0
+    self._unverified: set[tuple[str, str, str] | None] = set()
     self.max_guidance_cards_per_turn = max(1, max_guidance_cards_per_turn)
     self.max_total_cards = max(1, max_total_cards)
     self.state = PGState(
@@ -214,7 +209,6 @@ class ProceduralGraphRuntime:
   ) -> str:
     """Update PG state from a completed tool batch and emit 0-token 1-hop guidance."""
     self.state.turn += 1
-    mcp_set = mcp_names or set()
     st = self.state
     contract = shared_state.get("contract") or {}
     if contract.get("deliverables") or contract.get("hard_constraints"):
@@ -250,14 +244,18 @@ class ProceduralGraphRuntime:
           sig_arg = str(args["query"])[:60]
       turn_sigs.append(f"{cname}:{sig_arg}:{'E' if _ERROR_OUT_RE.search(res_txt[:300]) else 'O'}")
 
+      if not res_txt.strip() or _ERROR_OUT_RE.search(res_txt[:500]):
+        continue
+      if cname == "bash" and res_txt.partition("\n")[0] != "exit code 0":
+        continue
       if cname == "update_contract":
         st.contract_locked = True
         self._transition("CONTRACT_LOCK")
 
       if cname == "inspect_spreadsheet":
-        inspected_xlsx = True
+        inspected_xlsx |= bool(tool_evidence.opened_paths(cname, args, res_txt))
       elif cname == "inspect_ifc":
-        inspected_ifc = True
+        inspected_ifc |= bool(tool_evidence.opened_paths(cname, args, res_txt))
       elif cname == "bash" and isinstance(args, dict):
         cmd = str(args.get("command", ""))
         if "libreoffice" in cmd.lower() and "convert-to" in cmd.lower():
@@ -265,25 +263,24 @@ class ProceduralGraphRuntime:
         if "verify_constraints.py" in cmd:
           ran_verify_script = True
 
-      if cname == "mcp_call" and isinstance(args, dict):
-        effective_mcp = str(args.get("tool", ""))
-      else:
-        effective_mcp = cname if cname in mcp_set else ""
-
-      if effective_mcp:
-        if _MCP_MUTATING_RE.search(effective_mcp):
-          st.mcp_mutated = True
-          st.mcp_readback_since_mutation = False
-          mutated_mcp_this_turn = True
-          st.deliverable_written = True
-        elif _MCP_READ_RE.search(effective_mcp):
-          st.mcp_read_count += 1
-          read_mcp_this_turn = True
-          if st.mcp_mutated:
-            st.mcp_readback_since_mutation = True
-
       turn_exts.update(self._extract_touched_exts(cname, args))
 
+    events, self._mcp_cursor = tool_evidence.turn_mcp_events(
+        shared_state, self._mcp_cursor, executed, mcp_names,
+    )
+    for event in events:
+      if event.write:
+        st.mcp_mutated = mutated_mcp_this_turn = st.deliverable_written = True
+        if event.target in self._unverified:
+          # A later read cannot verify a previously overwritten version.
+          self._unverified.add(None)
+        self._unverified.add(event.target)
+      else:
+        st.mcp_read_count += 1
+        read_mcp_this_turn = True
+        if event.target:
+          self._unverified.discard(event.target)
+    st.mcp_readback_since_mutation = st.mcp_mutated and not self._unverified
     st.touched_exts.update(turn_exts)
 
     # Clear satisfied pending checks
@@ -306,7 +303,7 @@ class ProceduralGraphRuntime:
       st.pending_checks.add("doc")
     if "zip" in turn_exts:
       st.pending_checks.add("zip")
-    if mutated_mcp_this_turn:
+    if self._unverified:
       st.pending_checks.add("mcp_write")
 
     # Track repetitive loop / error streaks
@@ -449,7 +446,7 @@ class ProceduralGraphRuntime:
     self.state.node_turns["AUDIT_GATE"] = self.state.node_turns.get("AUDIT_GATE", 0) + 1
     if audit_ok:
       self.state.audit_passed_once = True
-      self.state.pending_checks.clear()
+      self.state.pending_checks.intersection_update({"mcp_write"})
       if self.state.optimize_hint_eligible:
         for e in self.edges_by_source.get("AUDIT_GATE", []):
           if e.get("condition") == "feasible_optimize_headroom":
